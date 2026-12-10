@@ -1,0 +1,22 @@
+[package]
+name = "cohere-mlx"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Slim, SOTA-optimized Apple MLX inference engine for Cohere Transcribe 2.0 and 2.0 Nano (derived from second-state/cohere_transcribe_rs)."
+
+[dependencies]
+safetensors = "0.5.3"
+memmap2 = "0.9"
+rustfft = "6"
+num-complex = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokenizers = { version = "0.22", default-features = false, features = ["fancy-regex"] }
+unicode-normalization = "0.1"
+unicode-general-category = "1"
+caseless = "0.2"
+anyhow = "1"
+
+[build-dependencies]
+cmake = "0.1"

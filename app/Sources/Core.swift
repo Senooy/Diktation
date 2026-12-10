@@ -2,6 +2,9 @@
 
 import AppKit
 import Foundation
+import OSLog
+
+private let coreLog = Logger(subsystem: "dev.local.diktation", category: "core")
 
 // MARK: - État envoyé par le cœur
 
@@ -66,28 +69,31 @@ struct CategoryInfo: Decodable, Equatable, Identifiable {
     let tone: String
 }
 
-/// Modèle téléchargeable (catalogue du cœur).
-struct CatalogModel: Decodable, Equatable, Identifiable {
-    struct Download: Decodable, Equatable {
+/// Modèle téléchargeable (Cohere Transcribe 2 multi-fichiers ou diarisation).
+struct CatalogModel: Decodable, Equatable, Identifiable, Sendable {
+    struct File: Decodable, Equatable, Sendable {
         let name: String
         let url: String
+        let bytes: Int64
+        let sha256: String
     }
     let file: String
+    let title: String
+    let subtitle: String
     let label: String
-    /// Taille exacte du fichier téléchargé (modèle ou archive).
+    /// Taille totale exacte de tous les fichiers à télécharger.
     let bytes: Int64
-    /// whisper, parakeet, nemotron, qwen3, cohere, canary, moonshine.
+    /// `cohere2` (MLX FP16) ou `diarization` (Pyannote / TitaNet).
     let engine: String
-    /// Archive tar.bz2 (sherpa-onnx) à extraire dans `archive_dir`.
+    /// Archive tar.bz2 à extraire dans `archive_dir` (pour Pyannote).
     let archive: Bool
     let archive_dir: String
-    let download: Download
+    let files: [File]
     /// Prend en charge la langue de dictée choisie.
     let supports_language: Bool
     let recommended: Bool
     let installed: Bool
     var id: String { file }
-    var url: String { download.url }
 }
 
 struct ToneInfo: Decodable, Equatable, Identifiable {
@@ -110,7 +116,6 @@ struct Replacement: Codable, Equatable, Hashable {
 struct Prefs: Decodable, Equatable {
     var language: String = "fr"
     var model: String = ""
-    var fast_transcription = false
     var dictionary: [String] = []
     var replacements: [Replacement] = []
     var snippets: [Snippet] = []
@@ -131,7 +136,6 @@ struct Prefs: Decodable, Equatable {
         func get<T: Decodable>(_ k: Key, _ d: T) -> T { (try? c.decode(T.self, forKey: k)) ?? d }
         language = get(.language, "fr")
         model = get(.model, "")
-        fast_transcription = get(.fast_transcription, false)
         dictionary = get(.dictionary, [])
         replacements = get(.replacements, [])
         snippets = get(.snippets, [])
@@ -147,7 +151,7 @@ struct Prefs: Decodable, Equatable {
     }
 
     enum Key: String, CodingKey {
-        case language, model, fast_transcription, dictionary, replacements, snippets, remove_fillers, voice_commands, sounds,
+        case language, model, dictionary, replacements, snippets, remove_fillers, voice_commands, sounds,
              keep_audio, auto_delete, restore_clipboard, rewrite, command, microphone
     }
 }
@@ -305,9 +309,14 @@ final class CoreModel: ObservableObject {
            let prefs = obj["prefs"] as? [String: Any] {
             rawPrefs = prefs
         }
-        if let s = try? JSONDecoder().decode(AppState.self, from: data), s != state {
-            state = s
-            MeetingCapture.shared.reconcile(recordingID: s.meetings.recording_id)
+        do {
+            let s = try JSONDecoder().decode(AppState.self, from: data)
+            if s != state {
+                state = s
+                MeetingCapture.shared.reconcile(recordingID: s.meetings.recording_id)
+            }
+        } catch {
+            coreLog.error("Échec décodage AppState : \(error.localizedDescription, privacy: .public)")
         }
     }
 

@@ -210,7 +210,7 @@ struct ToggleRow: View {
     let title: String
     let hint: String
     let isOn: Bool
-    let set: (Bool) -> Void
+    let set: @MainActor @Sendable (Bool) -> Void
     var body: some View {
         HStack(alignment: .center, spacing: 12) {
             VStack(alignment: .leading, spacing: 2) {

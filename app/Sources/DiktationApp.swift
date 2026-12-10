@@ -115,6 +115,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
 /// Glyphe « Écho » de la barre des menus : barre centrale et anneau (deux
 /// pendant une dictée). Image modèle : macOS la teinte selon le thème.
+@MainActor
 enum EchoGlyph {
     private static var cache: [Bool: NSImage] = [:]
 

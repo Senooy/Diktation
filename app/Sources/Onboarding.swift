@@ -169,8 +169,8 @@ struct OnboardingView: View {
             Button { go(.model) } label: {
                 HStack(spacing: 8) {
                     ProgressRing(progress: downloader.progress, indeterminate: downloader.phase == .verifying)
-                    Text(tr("Téléchargement · \(m.label.components(separatedBy: " (")[0]) · \(Int(downloader.progress * 100)) %",
-                            "Downloading · \(m.label.components(separatedBy: " (")[0]) · \(Int(downloader.progress * 100))%"))
+                    Text(tr("Téléchargement · \(m.title) · \(Int(downloader.progress * 100)) %",
+                            "Downloading · \(m.title) · \(Int(downloader.progress * 100))%"))
                         .body(11.5).foregroundStyle(Ink.secondary).monospacedDigit()
                 }
                 .padding(.horizontal, 10)
@@ -517,9 +517,9 @@ struct ModelStep: View {
         let s = core.state
         VStack(alignment: .leading, spacing: 14) {
             StepHeader(tag: tr("Transcription", "Transcription"),
-                       title: tr("Modèle de transcription", "Transcription model"),
-                       subtitle: tr("Whisper tourne sur ce Mac. Choisissez la langue de vos dictées et le modèle qui les écrit.",
-                                    "Whisper runs on this Mac. Pick the language you dictate in and the model that writes it down."))
+                       title: tr("Modèle Cohere Transcribe 2", "Cohere Transcribe 2 model"),
+                       subtitle: tr("Accéléré localement sur le GPU Apple Silicon (MLX). Choisissez la langue de vos dictées et le modèle qui les écrit.",
+                                    "Accelerated locally on the Apple Silicon GPU (MLX). Pick the language you dictate in and the model that writes it down."))
             VStack(alignment: .leading, spacing: 6) {
                 sectionLabel(tr("Langue de dictée", "Dictation language"))
                 FlowLayout(spacing: 6) {
@@ -590,12 +590,8 @@ struct ModelRow: View {
     let action: () -> Void
 
     var body: some View {
-        let parts = model.label.components(separatedBy: " (")
-        let title = parts[0]
-        let detail = parts.count > 1 ? parts[1].replacingOccurrences(of: ")", with: "") : nil
-        let hint: String? = model.recommended
-            ? tr("rapide et précis", "fast and accurate")
-            : detail
+        let title = model.title
+        let hint: String? = model.subtitle.isEmpty ? nil : model.subtitle
         Button(action: action) {
             HStack(spacing: 12) {
                 ZStack {
@@ -635,7 +631,7 @@ struct DownloadCard: View {
     let model: CatalogModel
 
     var body: some View {
-        let title = model.label.components(separatedBy: " (")[0]
+        let title = model.title
         Card(padding: 12) {
             switch downloader.phase {
             case .done:

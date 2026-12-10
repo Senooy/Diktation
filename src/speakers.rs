@@ -40,9 +40,10 @@ pub fn catalog() -> Vec<Value> {
         let have = if archive {
             dir.join(file).join(engine::COMPLETE_MARKER).is_file() && dir.join(file).join("model.onnx").is_file()
         } else { std::fs::metadata(dir.join(file)).is_ok_and(|m| m.len() == bytes) };
-        json!({"file":file, "label":label, "bytes":bytes, "engine":"diarization",
+        let url = format!("https://github.com/k2-fsa/sherpa-onnx/releases/download/{release}/{name}");
+        json!({"file":file, "title":label, "subtitle":"", "label":label, "bytes":bytes, "engine":"diarization",
             "archive":archive, "archive_dir":file,
-            "download":{"name":name,"url":format!("https://github.com/k2-fsa/sherpa-onnx/releases/download/{release}/{name}")},
+            "files":[{"name":name, "url":url, "bytes":bytes, "sha256":""}],
             "supports_language":true, "recommended":false, "installed":have})
     }).collect()
 }
@@ -75,20 +76,36 @@ impl Diarizer {
         let result = self.0.process(samples).context("speaker analysis failed")?;
         let mut turns = normalize(result.sort_by_start_time(), samples.len() as f32 / SAMPLE_RATE as f32);
         validate_voice_count(&turns, count)?;
-        let prompt = engine::build_prompt(&prefs.dictionary, &prefs.language);
-        for turn in &mut turns {
-            // No padding across turns: another speaker must not leak into this transcript.
+        // Collect all turn sub-chunks (no cross-turn padding so speakers never
+        // leak into each other), then decode them in GPU batches on MLX.
+        let mut ranges = Vec::new();
+        let mut owners = Vec::new();
+        for (turn_idx, turn) in turns.iter().enumerate() {
             let start = (turn.start * SAMPLE_RATE as f32) as usize;
             let end = ((turn.end * SAMPLE_RATE as f32).ceil() as usize).min(samples.len());
-            let mut parts = Vec::new();
-            for range in engine::chunk_ranges(&samples[start..end], SAMPLE_RATE as usize * 25) {
-                let chunk = &samples[start + range.start..start + range.end];
-                if chunk.len() < SAMPLE_RATE as usize / 4 { continue; }
-                let output = engine.transcribe_with_options(chunk, &prefs.language, &prompt, prefs.fast_transcription)?;
-                if !output.text.is_empty() { parts.push(output.text); }
+            if start >= end {
+                continue;
             }
+            for range in engine::chunk_ranges(&samples[start..end], SAMPLE_RATE as usize * 25) {
+                let sub_start = start + range.start;
+                let sub_end = start + range.end;
+                if sub_end - sub_start < SAMPLE_RATE as usize / 4 {
+                    continue;
+                }
+                ranges.push(sub_start..sub_end);
+                owners.push(turn_idx);
+            }
+        }
+        let decoded = engine.transcribe_ranges(samples, &ranges, &prefs.language)?;
+        let mut parts: Vec<Vec<String>> = vec![Vec::new(); turns.len()];
+        for (turn_idx, text) in owners.into_iter().zip(decoded) {
+            if !text.is_empty() {
+                parts[turn_idx].push(text);
+            }
+        }
+        for (turn, turn_parts) in turns.iter_mut().zip(parts) {
             // Preserve what was said: no rewriting, snippets or voice commands in conversations.
-            turn.text = parts.join(" ");
+            turn.text = turn_parts.join(" ");
         }
         Ok(turns)
     }

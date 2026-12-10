@@ -448,7 +448,7 @@ impl Controller {
         id: i64,
         samples: Option<Vec<f32>>,
         engine: Arc<Engine>,
-        mut prefs: Prefs,
+        prefs: Prefs,
         count: usize,
     ) {
         let tx = self.tx.clone();
@@ -475,8 +475,6 @@ impl Controller {
                     }
                 };
                 seconds = samples.len() as f32 / SAMPLE_RATE as f32;
-                // Accuracy mode is always used for the final meeting transcript.
-                prefs.fast_transcription = false;
                 let mut slot = diarizer
                     .lock()
                     .map_err(|_| anyhow::anyhow!("speaker engine unavailable"))?;
@@ -617,10 +615,7 @@ impl Controller {
                             let temp = path.with_extension("tmp");
                             audio::save_wav(&temp, &samples)?;
                             std::fs::rename(temp, path)?;
-                            let prompt = engine::build_prompt(&prefs.dictionary, &prefs.language);
-                            Ok(engine
-                                .transcribe_with_options(&samples, &prefs.language, &prompt, true)?
-                                .text)
+                            Ok(engine.transcribe(&samples, &prefs.language)?.text)
                         })();
                         let _ = tx.send(Event::Preview { id, end, result });
                         crate::core::wake();
@@ -752,7 +747,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires installed Parakeet/speaker models and DIKTATION_MEETING_FIXTURE WAV"]
+    #[ignore = "requires installed Cohere 2/speaker models and DIKTATION_MEETING_FIXTURE WAV"]
     fn real_meeting_pipeline_preserves_notes() {
         let fixture =
             std::env::var("DIKTATION_MEETING_FIXTURE").expect("public two-speaker WAV fixture");
@@ -766,7 +761,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let prefs = Prefs {
             language: "en".into(),
-            model: "nemo-parakeet-tdt-0.6b-v3-int8".into(),
+            model: engine::DEFAULT_MODEL.into(),
             ..Prefs::default()
         };
         store

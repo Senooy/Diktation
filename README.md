@@ -20,7 +20,7 @@
 
 ---
 
-Diktation is a free, open-source alternative to subscription dictation apps. Speech recognition runs **entirely on your Mac** with [whisper.cpp](https://github.com/ggml-org/whisper.cpp) on the GPU (Metal). No account, no cloud, no subscription, no telemetry. Your voice and your text never leave the machine.
+Diktation is a free, open-source alternative to subscription dictation apps. Speech recognition runs **entirely on your Mac** with **Cohere Transcribe 2** on the Apple Silicon GPU via **MLX FP16** (Metal). No account, no cloud, no subscription, no telemetry. Your voice and your text never leave the machine.
 
 ## Features
 
@@ -41,7 +41,7 @@ The **Meetings** sidebar opens a dedicated workspace: choose in-person microphon
 
 ## Speaker analysis and decoding speed
 
-Settings now includes optional fast Whisper decoding and two downloadable speaker models (~47 MB). Keep audio enabled, then use the speakers menu on a history entry to detect voices automatically or specify their count. Results include timestamps and a separate copy action; the original dictation is preserved. Speaker numbers belong to one recording, not to named identities across recordings. Overlapping speech is flagged but not separated into audio tracks.
+Cohere Transcribe 2 runs natively in FP16 on the Apple Silicon GPU via MLX, decoding dictation in tens of milliseconds and batch-decoding diarized meeting turns in parallel. Settings also includes two downloadable speaker models (~47 MB) for local diarization. Keep audio enabled, then use the speakers menu on a history entry (or the Meetings workspace) to detect voices automatically or specify their count. Results include timestamps and a separate copy action; the original dictation is preserved. Speaker numbers belong to one recording, not to named identities across recordings. Overlapping speech is flagged but not separated into audio tracks.
 
 See the [validation notes and measured limits](docs/transcription-et-intervenants.md) for reproducible commands and latency results.
 
@@ -49,7 +49,7 @@ See the [validation notes and measured limits](docs/transcription-et-intervenant
 
 - A Mac with **Apple silicon** (M1 or later).
 - **macOS 14 Sonoma** or later. Style per app and command mode need **macOS 26** with Apple Intelligence turned on; everything else works without it.
-- About **1.7 GB** of free space for the recommended model (a 574 MB compact model is offered too).
+- About **1 GB** of free space for the recommended **Cohere Transcribe 2 Nano** model (~4.3 GB for **Cohere Transcribe 2**).
 
 ## Install
 
@@ -81,27 +81,20 @@ The menu bar icon gives quick access to the window, the last dictation and Quit.
 ## Privacy
 
 - The microphone stays active during dictation and for up to 10 seconds afterward to reduce latency between recordings. A 300 ms pre-roll is kept in memory during that period; the stream then pauses.
-- Transcription runs locally with whisper.cpp. Style and command mode use Apple's on-device foundation model through the FoundationModels framework.
-- Network access checks and downloads app updates through GitHub Releases, and downloads models from the official [whisper.cpp repository on Hugging Face](https://huggingface.co/ggerganov/whisper.cpp) and [sherpa-onnx releases on GitHub](https://github.com/k2-fsa/sherpa-onnx/releases). Transcription and speaker analysis run locally.
+- Transcription runs locally with **Cohere Transcribe 2** on MLX (Apple Silicon GPU). Style and command mode use Apple's on-device foundation model through the FoundationModels framework.
+- Network access checks and downloads app updates through GitHub Releases, and downloads models with SHA-256 verification from the official [CohereLabs repositories on Hugging Face](https://huggingface.co/CohereLabs) and speaker diarization models from [sherpa-onnx releases on GitHub](https://github.com/k2-fsa/sherpa-onnx/releases). Transcription and speaker analysis run locally.
 - History, audio and settings live in `~/Library/Application Support/Diktation`. Delete that folder to erase everything.
 
 ## Models
 
-Pick and download models in **Settings → Transcription model** (or during the first run). Two engines run side by side: [whisper.cpp](https://github.com/ggml-org/whisper.cpp) on the GPU, and [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx) (ONNX Runtime) for the newer models. Times below are for a 7-second sentence on an M5 Pro, model already loaded.
+Pick and download models in **Settings → Transcription model** (or during the first run). Diktation focuses exclusively on **Cohere Transcribe 2** accelerated in FP16 on the Apple Silicon GPU via MLX, with fused Metal kernels, pre-allocated KV cache, adaptive VAD, and GPU batch decoding. Times below are measured on an M5 Pro, model loaded.
 
-| Model | Download | Languages | Speed | Notes |
-|---|---|---|---|---|
-| Whisper Turbo (`large-v3-turbo`) | 1.6 GB | ~100 | ~0.7–1.1 s | Recommended default; follows your dictionary |
-| NVIDIA Parakeet TDT v3 | 487 MB | 25 European | ~0.3 s | Very fast, excellent in English and French |
-| NVIDIA Nemotron 3.5 ASR (June 2026) | 475 MB | Multilingual | ~1.3 s | Newest NVIDIA model, forced or auto language |
-| Qwen3-ASR 0.6B (March 2026) | 879 MB | 52 | ~1.3 s | Recent multilingual model |
-| Cohere Transcribe (April 2026) | 1.7 GB | 14 | ~2 s | Most accurate of the newer models |
-| NVIDIA Canary 180M flash | 154 MB | en, fr, es, de | ~0.5 s | Ultra light; set the right dictation language (it translates otherwise) |
-| NVIDIA Parakeet Unified | 501 MB | English | ~0.3 s | Latest English Parakeet |
-| Moonshine base | 111 MB | English | ~0.1 s | Near-instant |
-| Whisper Turbo compact, Large v3, Small | 0.5–3.1 GB | ~100 | | Other whisper.cpp sizes |
+| Model | Download | RAM | Languages | 7 s dictation | 4m17s meeting | Notes |
+|---|---|---|---|---|---|---|
+| **Cohere Transcribe 2 Nano** | 914 MB | ~1 GB | 14 + auto | **55 ms** (129× RT) | **1.23 s** (208× RT) | Recommended default; instant & accurate |
+| **Cohere Transcribe 2** | 4.3 GB | ~4.5 GB | 14 + auto | **153 ms** (46× RT) | **3.30 s** (78× RT) | Maximum accuracy |
 
-Only Whisper reads the personal dictionary before transcribing; automatic corrections and voice shortcuts work with every model. Each model keeps its own license (see its page on Hugging Face or in the sherpa-onnx releases). Models are stored in `~/Library/Application Support/Diktation/models` (whisper files in `~/.cache/whisper` are picked up too).
+Supported languages: English, French, German, Spanish, Italian, Portuguese, Dutch, Polish, Greek, Arabic, Japanese, Chinese, Korean, Vietnamese, plus automatic language detection. Each model keeps its own license (see its page on Hugging Face). Models are stored in `~/Library/Application Support/Diktation/models` and verified by SHA-256.
 
 ## Build from source
 
@@ -135,7 +128,9 @@ SwiftUI app (app/Sources)          Rust core (src/, libdiktation.a)
   windows, onboarding, pill  ◀──▶   C API: dk_start / dk_send / dk_state
   model download                    hotkey  CGEventTap, modifier-only shortcuts
                                     audio   CoreAudio via cpal, 16 kHz, adaptive level meter
-                                    engine  whisper.cpp (Metal), kept in memory
+                                    engine  Cohere Transcribe 2 (MLX FP16 Metal), kept in memory
+                                    vad     adaptive silence trimming & meeting chunking
+                                    speakers Pyannote 3.0 + TitaNet diarization (sherpa-onnx)
                                     text    fillers, corrections, voice shortcuts
                                     macos   paste via ⌘V, clipboard restore, selection
                                     assist  per-app tone, command mode
@@ -149,9 +144,9 @@ The core runs on its own thread and sends the UI two kinds of events: `changed` 
 
 - [Sparkle](https://sparkle-project.org/) for signed macOS updates.
 
-- [whisper.cpp](https://github.com/ggml-org/whisper.cpp) by Georgi Gerganov and contributors, and OpenAI's Whisper models.
-- [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx) by k2-fsa (Apache-2.0) and [ONNX Runtime](https://github.com/microsoft/onnxruntime) (MIT), and the NVIDIA, Alibaba Qwen, Cohere and Useful Sensors teams for their open speech models.
-- [whisper-rs](https://github.com/tazz4843/whisper-rs), [cpal](https://github.com/RustAudio/cpal), [objc2](https://github.com/madsmtm/objc2), [rusqlite](https://github.com/rusqlite/rusqlite).
+- [Cohere Transcribe 2](https://huggingface.co/CohereLabs) and [Apple MLX](https://github.com/ml-explore/mlx) (MIT), with `crates/cohere-mlx` derived from [cohere_transcribe_rs](https://github.com/second-state/cohere_transcribe_rs) (Apache-2.0).
+- [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx) by k2-fsa (Apache-2.0) and [ONNX Runtime](https://github.com/microsoft/onnxruntime) (MIT) for local speaker diarization (Pyannote 3.0 + NVIDIA TitaNet).
+- [cpal](https://github.com/RustAudio/cpal), [objc2](https://github.com/madsmtm/objc2), [rusqlite](https://github.com/rusqlite/rusqlite).
 
 ## License
 

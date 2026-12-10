@@ -1,11 +1,12 @@
 //! Réglages, enregistrés en JSON dans
 //! `~/Library/Application Support/Diktation/prefs.json`.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
 use crate::assist::Tones;
+use crate::engine::DEFAULT_MODEL;
 use crate::hotkey::{Chord, Key};
 
 pub fn data_dir() -> PathBuf {
@@ -24,7 +25,7 @@ pub struct Snippet {
     pub text: String,
 }
 
-/// Correction systématique : `from` (ce que whisper écrit) devient `to`.
+/// Correction systématique : `from` (ce que le moteur écrit) devient `to`.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Replacement {
     pub from: String,
@@ -37,13 +38,11 @@ pub struct Prefs {
     /// Combinaison de modificateurs à maintenir pour dicter. Deux appuis
     /// rapides passent en mains libres.
     pub chord: Chord,
-    /// Code langue whisper (`fr`, `en`, `auto`…).
+    /// Code langue Cohere Transcribe 2 (`fr`, `en`, `auto`…).
     pub language: String,
-    /// Greedy Whisper decoding; opt in to trade accuracy for latency.
-    pub fast_transcription: bool,
-    /// Fichier du modèle (`ggml-large-v3-turbo.bin`).
+    /// Identifiant du modèle (`cohere-transcribe-2.0-nano` ou `cohere-transcribe-2.0`).
     pub model: String,
-    /// Mots à bien orthographier (amorce whisper).
+    /// Mots à bien orthographier (transmis à la reformulation Apple Intelligence).
     pub dictionary: Vec<String>,
     pub replacements: Vec<Replacement>,
     pub snippets: Vec<Snippet>,
@@ -58,7 +57,7 @@ pub struct Prefs {
     pub auto_delete: bool,
     /// Remet le presse-papiers d'avant après le collage.
     pub restore_clipboard: bool,
-    /// Arrêt automatique du mode mains libres (minutes).
+    /// Arrêt automatique du mode mains libres / réunion (minutes).
     pub hands_free_max_minutes: u32,
     /// Reformule la dictée selon l'app active (Apple Intelligence, local).
     pub rewrite: bool,
@@ -77,8 +76,7 @@ impl Default for Prefs {
         Self {
             chord: Chord::default(),
             language: if crate::i18n::is_french() { "fr" } else { "en" }.into(),
-            fast_transcription: false,
-            model: "ggml-large-v3-turbo.bin".into(),
+            model: DEFAULT_MODEL.into(),
             dictionary: vec!["Diktation".into()],
             replacements: Vec::new(),
             snippets: Vec::new(),
@@ -88,7 +86,7 @@ impl Default for Prefs {
             keep_audio: true,
             auto_delete: false,
             restore_clipboard: true,
-            hands_free_max_minutes: 10,
+            hands_free_max_minutes: 60,
             rewrite: true,
             tones: Tones::default(),
             command: true,
@@ -100,31 +98,81 @@ impl Default for Prefs {
 
 impl Prefs {
     pub fn load() -> Self {
-        std::fs::read_to_string(path())
+        Self::load_from(&path())
+    }
+
+    pub fn load_from(file: &Path) -> Self {
+        let mut p: Self = std::fs::read_to_string(file)
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        // Migration douce d'anciens réglages (Whisper / sherpa-onnx → Cohere 2 Nano).
+        if crate::engine::spec(&p.model).is_none() {
+            p.model = DEFAULT_MODEL.into();
+        }
+        p
     }
 
     pub fn save(&self) {
-        let dir = data_dir();
-        let _ = std::fs::create_dir_all(&dir);
+        self.save_to(&path());
+    }
+
+    pub fn save_to(&self, file: &Path) {
+        if let Some(dir) = file.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
         if let Ok(json) = serde_json::to_string_pretty(self) {
-            let tmp = dir.join("prefs.json.tmp");
+            let tmp = file.with_extension("json.tmp");
             if std::fs::write(&tmp, json).is_ok() {
-                let _ = std::fs::rename(tmp, path());
+                let _ = std::fs::rename(tmp, file);
             }
         }
     }
 }
 
-/// Langues proposées : (code whisper, libellé).
-pub const LANGUAGES: [(&str, &str); 7] = [
+/// Les 14 langues prises en charge par Cohere Transcribe 2 + détection automatique.
+pub const LANGUAGES: [(&str, &str); 15] = [
     ("fr", "Français"),
     ("en", "English"),
     ("auto", "Auto"),
     ("es", "Español"),
     ("de", "Deutsch"),
     ("it", "Italiano"),
+    ("pt", "Português"),
+    ("nl", "Nederlands"),
+    ("pl", "Polski"),
+    ("el", "Ελληνικά"),
     ("ar", "العربية"),
+    ("ja", "日本語"),
+    ("zh", "中文"),
+    ("ko", "한국어"),
+    ("vi", "Tiếng Việt"),
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn roundtrip_and_migrates_legacy_model() {
+        let dir = std::env::temp_dir().join(format!("diktation-prefs-test-{}", std::process::id()));
+        let file = dir.join("prefs.json");
+        let _ = std::fs::create_dir_all(&dir);
+
+        // Ancien fichier prefs.json pointant vers Whisper.
+        std::fs::write(&file, r#"{"model":"ggml-large-v3-turbo.bin","language":"fr","sounds":false,"fast_transcription":true}"#).unwrap();
+        let loaded = Prefs::load_from(&file);
+        assert_eq!(loaded.model, DEFAULT_MODEL);
+        assert_eq!(loaded.language, "fr");
+        assert!(!loaded.sounds);
+        assert!(loaded.restore_clipboard);
+
+        let mut updated = loaded;
+        updated.model = "cohere-transcribe-2.0".into();
+        updated.save_to(&file);
+        let reloaded = Prefs::load_from(&file);
+        assert_eq!(reloaded.model, "cohere-transcribe-2.0");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

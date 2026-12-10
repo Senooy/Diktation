@@ -140,10 +140,10 @@ struct UpdateSettings: View {
             }.padding(.vertical, 8)
             ToggleRow(title: tr("Rechercher automatiquement", "Check automatically"),
                       hint: tr("Vérifie chaque jour si une nouvelle version est disponible.", "Checks daily for a new version."),
-                      isOn: updates.automaticChecks, set: updates.setAutomaticChecks)
+                      isOn: updates.automaticChecks) { updates.setAutomaticChecks($0) }
             ToggleRow(title: tr("Télécharger les mises à jour", "Download updates"),
                       hint: tr("Télécharge en arrière-plan et installe à la fermeture de l’app.", "Downloads in the background and installs when the app quits."),
-                      isOn: updates.automaticDownloads, set: updates.setAutomaticDownloads)
+                      isOn: updates.automaticDownloads) { updates.setAutomaticDownloads($0) }
                 .disabled(!updates.automaticChecks)
             if updates.waitingForSession || updates.sessionActive {
                 Text(tr("Votre session passe en premier. La mise à jour attendra.", "Your session comes first. The update will wait.")).body(11).foregroundStyle(Ink.secondary)

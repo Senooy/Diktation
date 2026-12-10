@@ -53,6 +53,12 @@ fn helper_path() -> Option<PathBuf> {
     [dir.join("diktation-llm"), dir.join("../diktation-llm")].into_iter().find(|p| p.is_file())
 }
 
+impl Default for Llm {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Llm {
     pub fn new() -> Self {
         Self { helper: Mutex::new(None), status: Mutex::new(Status::Unknown), next_id: AtomicU64::new(1) }

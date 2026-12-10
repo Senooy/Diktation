@@ -1,7 +1,10 @@
 //! Outils de test en ligne de commande, sans interface (l'app elle-même est
 //! en Swift, dans `app/`, et lie le cœur comme bibliothèque statique).
 //!
-//! - `diktation --transcribe fichier.wav [modèle]` (identifiant du catalogue)
+//! - `diktation --transcribe fichier.wav [modèle]`
+//! - `diktation --meeting fichier.wav [modèle]` (mode réunion + horodatages)
+//! - `diktation --benchmark fichier.wav [modèle]`
+//! - `diktation --diarize fichier.wav [nb_intervenants] [modèle] [dossier_intervenants]`
 //! - `diktation --rewrite <bundle id> "texte" ["titre de fenêtre"]`
 //! - `diktation --command "consigne" ["sélection"]`
 //! - `diktation --selection` (lit la sélection de l'app au premier plan)
@@ -17,30 +20,55 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     match args.get(1).map(String::as_str) {
         Some("--transcribe") if args.len() >= 3 => cli_transcribe(&args[2], args.get(3).map(String::as_str)),
-        Some("--benchmark") if args.len() >= 3 => cli_benchmark(&args[2], args.get(3).map(String::as_str)),
-        Some("--diarize") if args.len() >= 3 => cli_diarize(&args[2], args.get(3).and_then(|s| s.parse().ok()).unwrap_or(0), args.get(4).map(String::as_str), args.get(5).map(String::as_str)),
+        Some("--meeting") if args.len() >= 3 => cli_meeting(&args[2], args.get(3).map(String::as_str)),
+        Some("--benchmark" | "--bench") if args.len() >= 3 => cli_benchmark(&args[2], args.get(3).map(String::as_str)),
+        Some("--diarize") if args.len() >= 3 => cli_diarize(
+            &args[2],
+            args.get(3).and_then(|s| s.parse().ok()).unwrap_or(0),
+            args.get(4).map(String::as_str),
+            args.get(5).map(String::as_str),
+        ),
         Some("--rewrite") if args.len() >= 4 => cli_rewrite(&args[2], &args[3], args.get(4).map(String::as_str)),
         Some("--command") if args.len() >= 3 => cli_command(&args[2], args.get(3).map(String::as_str)),
         Some("--selection") => cli_selection(),
         _ => eprintln!(
-            "usage : diktation --transcribe f.wav [model] | --benchmark f.wav [model] | --diarize f.wav [count=0] [model] [speaker-model-dir] | --rewrite <bundle id> \"texte\" [titre] | --command \"consigne\" [sélection] | --selection"
+            "usage : diktation --transcribe f.wav [model] | --meeting f.wav [model] | --benchmark f.wav [model] | --diarize f.wav [count=0] [model] [speaker-model-dir] | --rewrite <bundle id> \"texte\" [titre] | --command \"consigne\" [sélection] | --selection"
         ),
     }
 }
 
 fn cli_transcribe(path: &str, model: Option<&str>) {
     let prefs = Prefs::load();
-    let model = engine::resolve_model(model.unwrap_or(&prefs.model)).expect("aucun modèle");
+    let model = engine::resolve_model(model.unwrap_or(&prefs.model)).expect("aucun modèle Cohere 2 installé");
     eprintln!("modèle : {}", model.display());
     let t = Instant::now();
     let eng = Engine::load(&model).expect("chargement");
-    eprintln!("modèle chargé en {:?}", t.elapsed());
+    eprintln!("modèle chargé + préchauffé en {:?}", t.elapsed());
     let samples = audio::load_wav(std::path::Path::new(path)).expect("wav");
-    let out = eng
-        .transcribe_with_options(&samples, &prefs.language, &engine::build_prompt(&prefs.dictionary, &prefs.language), prefs.fast_transcription)
-        .expect("transcription");
-    println!("[{} ms] brut : {}", out.millis, out.text);
+    let audio_secs = samples.len() as f64 / engine::SAMPLE_RATE as f64;
+    let out = eng.transcribe(&samples, &prefs.language).expect("transcription");
+    let rtf = if out.millis > 0 { audio_secs / (out.millis as f64 / 1000.0) } else { 0.0 };
+    println!("[{} ms · {:.1}× temps réel] brut : {}", out.millis, rtf, out.text);
     println!("final : {}", text::process(&out.text, &prefs));
+}
+
+fn cli_meeting(path: &str, model: Option<&str>) {
+    let prefs = Prefs::load();
+    let model = engine::resolve_model(model.unwrap_or(&prefs.model)).expect("aucun modèle Cohere 2 installé");
+    eprintln!("modèle : {}", model.display());
+    let t = Instant::now();
+    let eng = Engine::load(&model).expect("chargement");
+    eprintln!("modèle chargé + préchauffé en {:?}", t.elapsed());
+    let samples = audio::load_wav(std::path::Path::new(path)).expect("wav");
+    let out = eng.transcribe_meeting(&samples, &prefs.language).expect("transcription réunion");
+    let rtf = if out.millis > 0 { out.audio_secs / (out.millis as f64 / 1000.0) } else { 0.0 };
+    eprintln!(
+        "réunion {:.1} s (parole {:.1} s) → {} ms ({:.1}× temps réel, {} mots, {} segments)",
+        out.audio_secs, out.speech_secs, out.millis, rtf, out.words.len(), out.segments.len()
+    );
+    for seg in &out.segments {
+        println!("[{:02}:{:02}–{:02}:{:02}] {}", (seg.start as u64) / 60, (seg.start as u64) % 60, (seg.end as u64) / 60, (seg.end as u64) % 60, seg.text);
+    }
 }
 
 fn cli_rewrite(bundle_id: &str, text: &str, title: Option<&str>) {
@@ -65,8 +93,6 @@ fn cli_command(instruction: &str, selection: Option<&str>) {
     }
 }
 
-/// Comme un appui sur le raccourci du mode commande : arbre d'Accessibilité
-/// demandé, ~1,5 s de consigne, puis lecture.
 fn cli_selection() {
     std::thread::sleep(Duration::from_secs(1));
     macos::enable_accessibility_tree(&macos::frontmost_bundle_id().unwrap_or_default());
@@ -84,7 +110,6 @@ fn cli_selection() {
     println!("fenêtre {title:?} → {}", assist::category_in(&bundle_id, title.as_deref()).label());
 }
 
-/// Repeated inference in one process measures the path used by the app.
 fn cli_benchmark(path: &str, model: Option<&str>) {
     let prefs = Prefs::load();
     let model = engine::resolve_model(model.unwrap_or(&prefs.model)).expect("model");
@@ -92,19 +117,22 @@ fn cli_benchmark(path: &str, model: Option<&str>) {
     let started = Instant::now();
     let eng = Engine::load(&model).expect("loading model");
     eprintln!("load_ms={}", started.elapsed().as_millis());
-    let prompt = engine::build_prompt(&prefs.dictionary, &prefs.language);
-    for fast in [false, true] {
-        for run in 0..4 {
-            let out = eng.transcribe_with_options(&samples, &prefs.language, &prompt, fast).expect("transcription");
-            println!("{}", serde_json::json!({"fast":fast,"run":run,"millis":out.millis,
-                "audio_seconds":samples.len() as f64 / engine::SAMPLE_RATE as f64,"text":out.text}));
-        }
+    for run in 0..4 {
+        let out = eng.transcribe(&samples, &prefs.language).expect("transcription");
+        println!(
+            "{}",
+            serde_json::json!({
+                "run": run,
+                "millis": out.millis,
+                "audio_seconds": samples.len() as f64 / engine::SAMPLE_RATE as f64,
+                "text": out.text
+            })
+        );
     }
 }
 
 fn cli_diarize(path: &str, count: usize, model: Option<&str>, dir: Option<&str>) {
     let mut prefs = Prefs::load();
-    // Diarization recordings can contain multiple languages.
     prefs.language = "auto".into();
     let model = engine::resolve_model(model.unwrap_or(&prefs.model)).expect("model");
     let eng = Engine::load(&model).expect("loading model");

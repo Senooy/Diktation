@@ -1,5 +1,6 @@
 //! Cœur de Diktation, sans interface : relève les événements du raccourci
-//! global, ouvre le micro, lance whisper, reformule ou applique une commande
+//! global, ouvre le micro, lance Cohere Transcribe 2 (MLX FP16), gère les
+//! réunions et la diarisation locale, reformule ou applique une commande
 //! (Apple Intelligence), colle le texte dans l'app active et tient
 //! l'historique.
 //!
@@ -10,10 +11,12 @@
 //! envoie des commandes (`command`) et reçoit deux événements : `changed`
 //! (relire l'état) et `pill` (pastille à afficher, au rythme des tours).
 
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Condvar, Mutex};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
@@ -22,10 +25,10 @@ use serde_json::{Value, json};
 
 use crate::engine::{self, Engine};
 use crate::hotkey::{self, Event};
+use crate::i18n::{is_french, tr};
 use crate::prefs::{self, Prefs};
 use crate::store::{self, Entry, Store};
-use crate::i18n::{is_french, tr};
-use crate::{assist, audio, llm, macos, text, speakers};
+use crate::{assist, audio, llm, macos, speakers, text, vad};
 
 /// Rythme pendant l'écoute, la transcription ou avec la pastille affichée.
 const TICK: Duration = Duration::from_millis(33);
@@ -43,6 +46,8 @@ const HISTORY_LIMIT: usize = 200;
 const MESSAGE_FOR: Duration = Duration::from_millis(1400);
 /// Apple Intelligence indisponible : on revérifie de temps en temps.
 const LLM_RECHECK: Duration = Duration::from_secs(60);
+/// Fréquence de sondage VAD pendant une longue dictée mains libres.
+const LIVE_POLL: Duration = Duration::from_millis(900);
 
 /// Délai accordé au modèle selon la longueur du texte (mesuré : ~3,7 s pour
 /// un email dicté de 630 caractères, outil lancé à froid). Au-delà, la
@@ -55,11 +60,41 @@ fn command_timeout(text: &str) -> Duration {
     Duration::from_millis(8000 + 8 * text.chars().count() as u64).min(Duration::from_secs(90))
 }
 
+// ── Streaming incrémental pendant les longues dictées mains libres ──────────
+
+#[derive(Default)]
+struct LiveBuffer {
+    chunks: Vec<String>,
+    cursor: usize,
+    busy: bool,
+}
+
+struct LiveSession {
+    buf: Arc<Mutex<LiveBuffer>>,
+    in_flight: Option<JoinHandle<()>>,
+    last_poll: Instant,
+}
+
+impl LiveSession {
+    fn new() -> Self {
+        Self {
+            buf: Arc::new(Mutex::new(LiveBuffer::default())),
+            in_flight: None,
+            last_poll: Instant::now(),
+        }
+    }
+}
+
 // ── État ────────────────────────────────────────────────────────────────────
 
 enum Phase {
     Idle,
-    Listening { hands_free: bool, started: Instant, app: String },
+    Listening {
+        hands_free: bool,
+        started: Instant,
+        app: String,
+        live: LiveSession,
+    },
     Transcribing,
 }
 
@@ -98,6 +133,15 @@ enum Assist {
     None,
     Rewrite { llm: Arc<llm::Llm>, instructions: String },
     Command { llm: Arc<llm::Llm> },
+}
+
+/// Dictée en attente de la fin du chargement initial du modèle.
+struct PendingTranscription {
+    samples: Vec<f32>,
+    seconds: f32,
+    app: String,
+    assist: Assist,
+    live: Option<LiveSession>,
 }
 
 /// Résultats des fils de travail.
@@ -139,8 +183,8 @@ pub struct Core {
     bundle_id: String,
     /// Sa catégorie (pour un navigateur : celle de l'onglet actif).
     category: assist::Category,
-    /// Une tâche whisper attend le modèle : (audio, durée, app, plan).
-    waiting: Option<(Vec<f32>, f32, String, Assist)>,
+    /// Une tâche de transcription attend la fin du chargement du modèle.
+    waiting: Option<PendingTranscription>,
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
     /// L'état a changé : l'interface doit le relire.
@@ -151,6 +195,14 @@ pub struct Core {
     stats: (i64, i64, f64),
     /// Micros présents (relus à la demande des Réglages) et micro du système.
     mics: (Vec<String>, Option<String>),
+    /// Cache des modèles installés (évite les `stat()` répétés dans `state_json`).
+    installed_models: Vec<PathBuf>,
+}
+
+impl Default for Core {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl Core {
@@ -208,6 +260,7 @@ impl Core {
             audio_started: !onboarding,
             stats: (0, 0, 0.0),
             mics: (Vec::new(), None),
+            installed_models: engine::available_models(),
         };
         core.stats = core.store.as_ref().map(|s| s.stats()).unwrap_or((0, 0, 0.0));
         core.load_engine();
@@ -218,23 +271,25 @@ impl Core {
     fn load_engine(&mut self) {
         let generation = self.engine_generation.fetch_add(1, Ordering::SeqCst) + 1;
         let latest = self.engine_generation.clone();
+        self.installed_models = engine::available_models();
         self.engine = None;
         self.engine_failed = false;
         self.dirty = true;
         let Some(model) = engine::resolve_model(&self.prefs.model) else {
             self.engine_failed = true;
-            self.engine_status = tr("Aucun modèle de transcription installé", "No transcription model installed").into();
-            if let Some((_, seconds, app, _)) = self.waiting.take() {
-                self.finish(Err(anyhow::anyhow!(self.engine_status.clone())), None, seconds, app);
+            self.engine_status = tr("Aucun modèle Cohere Transcribe 2 installé", "No Cohere Transcribe 2 model installed").into();
+            if let Some(p) = self.waiting.take() {
+                self.finish(Err(anyhow::anyhow!(self.engine_status.clone())), None, p.seconds, p.app);
             }
             return;
         };
-        let name = model.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let id = engine::id_of(&model);
+        let name = engine::spec(&id).map_or_else(|| id.clone(), |m| m.title().to_string());
         self.engine_status = if is_french() { format!("Chargement de {name}…") } else { format!("Loading {name}…") };
         let tx = self.tx.clone();
         std::thread::spawn(move || {
             static LOAD: Mutex<()> = Mutex::new(());
-            let _load = LOAD.lock().unwrap();
+            let _load = LOAD.lock().unwrap_or_else(|e| e.into_inner());
             if latest.load(Ordering::SeqCst) != generation { return; }
             let t = Instant::now();
             let result = Engine::load(&model).map(|e| (Arc::new(e), t.elapsed()));
@@ -282,8 +337,11 @@ impl Core {
 
         let max = Duration::from_secs(self.prefs.hands_free_max_minutes.max(1) as u64 * 60);
         let mut auto_stop = false;
-        match &self.phase {
-            Phase::Listening { hands_free, started, .. } => {
+        let engine_for_live = self.engine.clone();
+        let lang_for_live = self.prefs.language.clone();
+        let command_mode = self.command_mode;
+        match &mut self.phase {
+            Phase::Listening { hands_free, started, live, .. } => {
                 if let Some(e) = audio::take_error() {
                     self.last_error = Some(format!("{} : {e}", tr("Micro", "Microphone")));
                     self.discard(false);
@@ -297,10 +355,16 @@ impl Core {
                 self.pill.hands_free = *hands_free;
                 self.pill.secs = started.elapsed().as_secs() as u32;
                 auto_stop = *hands_free && started.elapsed() > max;
-                // La pastille n'apparaît qu'après PILL_DELAY : fn+flèche ou
-                // fn+effacer ne la font pas clignoter.
                 if !self.pill.visible && started.elapsed() > PILL_DELAY {
                     self.pill.visible = true;
+                }
+                // Pré-transcription en arrière-plan pour les longues dictées
+                // mains libres : les tronçons naturels sont déjà prêts à l'arrêt.
+                if *hands_free && !command_mode && live.last_poll.elapsed() >= LIVE_POLL {
+                    live.last_poll = Instant::now();
+                    if let Some(eng) = engine_for_live {
+                        Self::poll_live_chunk(live, eng, lang_for_live);
+                    }
                 }
             }
             Phase::Transcribing => {
@@ -345,15 +409,15 @@ impl Core {
                         format!("{name} ready (loaded in {:.1} s)", took.as_secs_f32())
                     };
                     self.engine = Some(engine);
-                    if let Some((samples, seconds, app, assist)) = self.waiting.take() {
-                        self.spawn_transcription(samples, seconds, app, assist);
+                    if let Some(p) = self.waiting.take() {
+                        self.spawn_transcription(p.samples, p.seconds, p.app, p.assist, p.live);
                     }
                 }
                 Err(e) => {
                     self.engine_failed = true;
                     self.engine_status = format!("{} : {e}", tr("Erreur du modèle", "Model error"));
-                    if let Some((_samples, seconds, app, _)) = self.waiting.take() {
-                        self.finish(Err(anyhow::anyhow!(tr("modèle de transcription indisponible", "transcription model unavailable"))), None, seconds, app);
+                    if let Some(p) = self.waiting.take() {
+                        self.finish(Err(anyhow::anyhow!(tr("modèle de transcription indisponible", "transcription model unavailable"))), None, p.seconds, p.app);
                     }
                 }
             },
@@ -545,11 +609,50 @@ impl Core {
         audio::start();
         hotkey::LISTENING.store(true, Ordering::SeqCst);
         let app = macos::frontmost_app().unwrap_or_default();
-        self.phase = Phase::Listening { hands_free: false, started: Instant::now(), app };
+        self.phase = Phase::Listening {
+            hands_free: false,
+            started: Instant::now(),
+            app,
+            live: LiveSession::new(),
+        };
         self.last_error = None;
         self.pill_close_at = None;
         self.pill = Pill { command: self.command_mode, bundle_id: self.bundle_id.clone(), ..Pill::default() };
         self.dirty = true;
+    }
+
+    fn poll_live_chunk(live: &mut LiveSession, engine: Arc<Engine>, language: String) {
+        let cursor = {
+            let guard = live.buf.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.busy {
+                return;
+            }
+            guard.cursor
+        };
+        let available = audio::captured_len();
+        if available.saturating_sub(cursor) < engine::SAMPLE_RATE as usize * 12 {
+            return;
+        }
+        let pending = audio::peek_from(cursor);
+        let Some(split_rel) = vad::find_live_split(&pending, 0, engine::SAMPLE_RATE, 12.0, 26.0) else {
+            return;
+        };
+        let chunk = pending[..split_rel].to_vec();
+        let new_cursor = cursor + split_rel;
+        {
+            let mut guard = live.buf.lock().unwrap_or_else(|e| e.into_inner());
+            guard.busy = true;
+        }
+        let buf = live.buf.clone();
+        live.in_flight = Some(std::thread::spawn(move || {
+            let text = engine.transcribe(&chunk, &language).ok().map(|o| o.text).unwrap_or_default();
+            let mut guard = buf.lock().unwrap_or_else(|e| e.into_inner());
+            if !text.is_empty() {
+                guard.chunks.push(text);
+            }
+            guard.cursor = new_cursor;
+            guard.busy = false;
+        }));
     }
 
     fn discard(&mut self, audible: bool) {
@@ -565,7 +668,7 @@ impl Core {
     }
 
     fn stop_and_transcribe(&mut self) {
-        let Phase::Listening { app, started, .. } = std::mem::replace(&mut self.phase, Phase::Transcribing) else {
+        let Phase::Listening { app, started, live, .. } = std::mem::replace(&mut self.phase, Phase::Transcribing) else {
             return;
         };
         hotkey::LISTENING.store(false, Ordering::SeqCst);
@@ -587,32 +690,59 @@ impl Core {
 
         let assist = self.assist_plan();
         if self.engine.is_some() {
-            self.spawn_transcription(samples, seconds, app, assist);
+            self.spawn_transcription(samples, seconds, app, assist, Some(live));
         } else if self.engine_failed {
             self.finish(Err(anyhow::anyhow!(tr("modèle de transcription indisponible", "transcription model unavailable"))), None, seconds, app);
         } else {
             // Le modèle charge encore (juste après le lancement).
-            self.waiting = Some((samples, seconds, app, assist));
+            self.waiting = Some(PendingTranscription { samples, seconds, app, assist, live: Some(live) });
         }
     }
 
-    fn spawn_transcription(&mut self, samples: Vec<f32>, seconds: f32, app: String, assist: Assist) {
+    fn spawn_transcription(
+        &mut self,
+        samples: Vec<f32>,
+        seconds: f32,
+        app: String,
+        assist: Assist,
+        live: Option<LiveSession>,
+    ) {
         let Some(engine) = self.engine.clone() else { return };
         let prefs = self.prefs.clone();
         let tx = self.tx.clone();
         std::thread::spawn(move || {
             let started = Instant::now();
-            // Mode commande : la sélection est lue pendant que whisper
+            // Mode commande : la sélection est lue pendant que le moteur
             // transcrit la consigne.
             let command = matches!(assist, Assist::Command { .. });
             let selection = command.then(|| std::thread::spawn(read_selection));
-            let mut prompt = engine::build_prompt(&prefs.dictionary, &prefs.language);
-            if command {
-                prompt = format!("{prompt} {}", assist::COMMAND_PROMPT).trim().to_string();
-            }
-            let result = engine.transcribe_with_options(&samples, &prefs.language, &prompt, prefs.fast_transcription).and_then(|o| {
-                let mut text = text::process(&o.text, &prefs);
-                let mut raw = o.text;
+
+            // Si des tronçons ont déjà été transcrits en direct pendant l'écoute
+            // mains libres, on les récupère et on ne transcrit que la queue finale.
+            let (prefix_chunks, cursor) = if let Some(mut live) = live {
+                if let Some(handle) = live.in_flight.take() {
+                    let _ = handle.join();
+                }
+                let guard = live.buf.lock().unwrap_or_else(|e| e.into_inner());
+                (guard.chunks.clone(), guard.cursor.min(samples.len()))
+            } else {
+                (Vec::new(), 0)
+            };
+
+            let tail = &samples[cursor..];
+            let tail_result = if tail.len() >= (engine::SAMPLE_RATE as usize) / 4 {
+                engine.transcribe(tail, &prefs.language).map(|o| o.text)
+            } else {
+                Ok(String::new())
+            };
+
+            let result = tail_result.and_then(|tail_text| {
+                let mut combined = prefix_chunks;
+                if !tail_text.is_empty() {
+                    combined.push(tail_text);
+                }
+                let mut raw = combined.join(" ");
+                let mut text = text::process(&raw, &prefs);
                 if text.is_empty() { return Ok((text, raw, started.elapsed().as_millis())); }
                 match assist {
                     Assist::None => {}
@@ -707,8 +837,7 @@ impl Core {
         std::thread::spawn(move || {
             let result = (|| {
                 let samples = audio::load_wav(&path)?;
-                let prompt = engine::build_prompt(&prefs.dictionary, &prefs.language);
-                let out = engine.transcribe_with_options(&samples, &prefs.language, &prompt, prefs.fast_transcription)?;
+                let out = engine.transcribe(&samples, &prefs.language)?;
                 Ok((text::process(&out.text, &prefs), out.text, out.millis))
             })();
             let _ = tx.send(Msg::Retranscribed { id, audio: path, result });
@@ -820,7 +949,10 @@ impl Core {
             "analyze_speakers" => {
                 if let Some(id) = id { self.analyze_speakers(id, v["speakers"].as_u64().unwrap_or(0).min(20) as usize); }
             }
-            "refresh_models" => { self.dirty = true; }
+            "refresh_models" => {
+                self.installed_models = engine::available_models();
+                self.dirty = true;
+            }
             "paste_last" => self.paste_last(),
             "record_chord" => self.set_recording(on, false),
             "record_command" => self.set_recording(on, true),
@@ -855,29 +987,43 @@ impl Core {
             llm::Status::Unknown => json!({ "state": "unknown", "reason": "" }),
             llm::Status::Unavailable(r) => json!({ "state": "unavailable", "reason": r }),
         };
-        let active_model = self.engine.as_ref().map(|e| e.model.clone());
-        let installed = engine::available_models();
-        let models: Vec<Value> = installed
+        let active_model = self.engine.as_ref().map(|e| e.model_path.clone());
+        let models: Vec<Value> = self
+            .installed_models
             .iter()
             .map(|path| {
                 let file = engine::id_of(path);
-                let label = engine::spec(&file).map_or("?", |m| m.label());
+                let label = engine::spec(&file).map_or_else(|| "?".into(), |m| m.label());
                 let loaded = active_model.as_ref() == Some(path);
                 json!({ "file": file, "label": label, "loaded": loaded })
             })
             .collect();
-        // Catalogue pour l'accueil et les Réglages : ce qui peut se télécharger.
+        // Catalogue exclusif Cohere Transcribe 2 (GPU MLX FP16).
         let catalog: Vec<Value> = engine::MODELS
             .iter()
             .map(|m| {
-                let have = installed.iter().any(|p| engine::id_of(p) == m.file);
-                json!({ "file": m.file, "label": m.label(), "bytes": m.bytes,
-                        "engine": m.kind.id(),
-                        "archive": m.is_archive(),
-                        "archive_dir": m.archive_dir(),
-                        "download": { "name": m.download().0, "url": m.download().1 },
-                        "supports_language": m.supports(&self.prefs.language),
-                        "recommended": m.recommended, "installed": have })
+                let have = self.installed_models.iter().any(|p| engine::id_of(p) == m.file);
+                let files: Vec<Value> = m
+                    .downloads()
+                    .iter()
+                    .map(|(name, url, bytes, sha256)| {
+                        json!({ "name": name, "url": url, "bytes": bytes, "sha256": sha256 })
+                    })
+                    .collect();
+                json!({
+                    "file": m.file,
+                    "title": m.title(),
+                    "subtitle": m.subtitle(),
+                    "label": m.label(),
+                    "bytes": m.bytes,
+                    "engine": "cohere2",
+                    "archive": false,
+                    "archive_dir": m.file,
+                    "files": files,
+                    "supports_language": m.supports(&self.prefs.language),
+                    "recommended": m.recommended,
+                    "installed": have,
+                })
             })
             .collect();
         let history: Vec<Value> = self
@@ -942,20 +1088,31 @@ fn category_key(c: assist::Category) -> &'static str {
 // ── Fil du cœur ─────────────────────────────────────────────────────────────
 
 pub static CORE: Mutex<Option<Core>> = Mutex::new(None);
+static CMD_QUEUE: Mutex<VecDeque<Value>> = Mutex::new(VecDeque::new());
 
 static WAKE: (Mutex<bool>, Condvar) = (Mutex::new(false), Condvar::new());
+
+/// Enfile une commande de l'interface sans bloquer le fil appelant.
+pub fn enqueue_command(v: Value) {
+    CMD_QUEUE.lock().unwrap_or_else(|e| e.into_inner()).push_back(v);
+    wake();
+}
+
+fn drain_commands() -> Vec<Value> {
+    CMD_QUEUE.lock().unwrap_or_else(|e| e.into_inner()).drain(..).collect()
+}
 
 /// Réveille le fil du cœur avant la fin de son attente.
 pub fn wake() {
     let (flag, cv) = &WAKE;
-    *flag.lock().unwrap() = true;
+    *flag.lock().unwrap_or_else(|e| e.into_inner()) = true;
     cv.notify_one();
 }
 
 fn wait(timeout: Duration) {
     let (flag, cv) = &WAKE;
-    let guard = flag.lock().unwrap();
-    let (mut guard, _) = cv.wait_timeout_while(guard, timeout, |woken| !*woken).unwrap();
+    let guard = flag.lock().unwrap_or_else(|e| e.into_inner());
+    let (mut guard, _) = cv.wait_timeout_while(guard, timeout, |woken| !*woken).unwrap_or_else(|e| e.into_inner());
     *guard = false;
 }
 
@@ -966,14 +1123,18 @@ pub fn run(emit: impl Fn(&str) + Send + 'static) {
         .name("diktation-core".into())
         .spawn(move || {
             let core = Core::new();
-            *CORE.lock().unwrap() = Some(core);
+            *CORE.lock().unwrap_or_else(|e| e.into_inner()) = Some(core);
             let mut last_pill = Pill::default();
             let mut active = true;
             loop {
                 wait(if active { TICK } else { IDLE_TICK });
+                let cmds = drain_commands();
                 let (changed, pill) = {
-                    let mut guard = CORE.lock().unwrap();
+                    let mut guard = CORE.lock().unwrap_or_else(|e| e.into_inner());
                     let Some(core) = guard.as_mut() else { break };
+                    for cmd in cmds {
+                        core.command(&cmd);
+                    }
                     core.tick();
                     active = core.needs_fast_tick();
                     (std::mem::take(&mut core.dirty), core.pill.clone())

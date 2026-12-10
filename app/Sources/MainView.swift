@@ -452,7 +452,7 @@ struct DictionaryPage: View {
         VStack(alignment: .leading, spacing: 28) {
             VStack(alignment: .leading, spacing: 6) {
                 Text(tr("Dictionnaire", "Dictionary")).display(30)
-                Text(tr("Noms propres, marques et jargon : soufflés à whisper avant chaque dictée pour qu'il les écrive juste.", "Names, brands and jargon: whispered to the model before each dictation so it spells them right."))
+                Text(tr("Noms propres, marques et jargon : transmis à Apple Intelligence lors de la reformulation pour garder votre orthographe.", "Names, brands and jargon: passed to Apple Intelligence during rewriting so your spelling is preserved."))
                     .body(13).foregroundStyle(Ink.secondary).fixedSize(horizontal: false, vertical: true)
             }
             VStack(alignment: .leading, spacing: 12) {
@@ -482,9 +482,9 @@ struct DictionaryPage: View {
             }
             VStack(alignment: .leading, spacing: 12) {
                 SectionHeader(title: tr("Corrections automatiques", "Automatic corrections"),
-                              subtitle: tr("Quand whisper se trompe toujours de la même façon (« dictation » → « Diktation »).", "When whisper always gets a word wrong the same way (“dictation” → “Diktation”)."))
+                              subtitle: tr("Quand la transcription se trompe toujours de la même façon (« dictation » → « Diktation »).", "When transcription always gets a word wrong the same way (“dictation” → “Diktation”)."))
                 HStack(spacing: 8) {
-                    Field(placeholder: tr("Whisper écrit…", "Whisper writes…"), text: $from, onSubmit: addReplacement)
+                    Field(placeholder: tr("Le moteur écrit…", "Engine writes…"), text: $from, onSubmit: addReplacement)
                     Image(systemName: "arrow.right").foregroundStyle(Ink.muted)
                     Field(placeholder: tr("Remplacer par…", "Replace with…"), text: $to, onSubmit: addReplacement)
                     Button(tr("Ajouter", "Add"), action: addReplacement).buttonStyle(BlackButtonStyle())
@@ -780,8 +780,8 @@ struct ModelPicker: View {
                 if i > 0 { Divider().overlay(Ink.hairline) }
                 row(m, selected: m.installed && m.file == current, s: s)
             }
-            Text(tr("Whisper tourne sur le GPU et suit le dictionnaire. Les autres modèles (sherpa-onnx, sur le processeur) ne lisent pas le dictionnaire : les corrections automatiques s'appliquent quand même.",
-                    "Whisper runs on the GPU and follows the dictionary. The other models (sherpa-onnx, on the CPU) don't read the dictionary; automatic corrections still apply."))
+            Text(tr("Cohere Transcribe 2 tourne localement en FP16 sur le GPU Apple Silicon (MLX) : instantané en dictée comme en réunion, sans rien envoyer sur le réseau.",
+                    "Cohere Transcribe 2 runs locally in FP16 on the Apple Silicon GPU (MLX): instant for dictation and meetings, with nothing sent over the network."))
                 .body(11.5).foregroundStyle(Ink.muted).fixedSize(horizontal: false, vertical: true)
                 .padding(.vertical, 10)
         }
@@ -800,7 +800,7 @@ struct ModelPicker: View {
                 .foregroundStyle(selected ? Ink.primary : Ink.muted)
                 .contentTransition(.symbolEffect(.replace))
             VStack(alignment: .leading, spacing: 3) {
-                Text(m.label).body(13, weight: selected ? .medium : .regular).foregroundStyle(Ink.primary)
+                Text(m.title).body(13, weight: selected ? .medium : .regular).foregroundStyle(Ink.primary)
                 if downloading {
                     VStack(alignment: .leading, spacing: 4) {
                         ProgressView(value: downloader.progress).progressViewStyle(.linear).tint(Ink.primary).frame(maxWidth: 260)
@@ -813,6 +813,7 @@ struct ModelPicker: View {
                     Text(failed).body(11).foregroundStyle(Ink.coral).lineLimit(2)
                 } else {
                     Text([ModelDownloader.format(bytes: m.bytes),
+                          m.subtitle.isEmpty ? nil : m.subtitle,
                           m.supports_language ? nil : tr("ne prend pas en charge la langue choisie", "doesn't support the chosen language")]
                         .compactMap { $0 }.joined(separator: " · "))
                         .body(11).foregroundStyle(m.supports_language ? Ink.muted : Ink.coral)
@@ -872,10 +873,6 @@ struct SettingsPage: View {
 
             group(tr("Modèle de transcription", "Transcription model"), subtitle: s.engine.status) {
                 ModelPicker()
-                Divider().overlay(Ink.hairline)
-                ToggleRow(title: tr("Décodage Whisper rapide", "Fast Whisper decoding"),
-                          hint: tr("Réduit l’attente, avec un compromis possible sur la précision. Sans effet sur les autres modèles.", "Reduces latency, with a possible accuracy tradeoff. Other models are unaffected."),
-                          isOn: s.prefs.fast_transcription) { core.setPref("fast_transcription", $0) }
             }
 
             group(tr("Intervenants", "Speakers"), subtitle: tr("Analyse locale à la demande depuis l’historique. Gardez l’audio pour l’utiliser. Les numéros sont propres à chaque enregistrement ; les voix superposées peuvent être imprécises.", "Local analysis on demand from History. Keep audio to use it. Numbers belong to each recording; overlapping speech can be inaccurate.")) {

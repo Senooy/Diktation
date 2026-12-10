@@ -40,16 +40,19 @@ pub unsafe extern "C" fn dk_send(json: *const c_char) {
         eprintln!("diktation: commande illisible : {text}");
         return;
     };
-    if let Some(core) = CORE.lock().unwrap().as_mut() {
-        core.command(&v);
-    }
-    // Le fil du cœur publie le nouvel état sans attendre la fin de sa pause.
-    core::wake();
+    // File asynchrone : ne bloque jamais le fil principal Swift (MainActor)
+    // même pendant un `tick()` ou au tout début avant la création de `Core`.
+    core::enqueue_command(v);
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn dk_state() -> *mut c_char {
-    let json = CORE.lock().unwrap().as_ref().map(|c| c.state_json()).unwrap_or_else(|| "{}".into());
+    let json = CORE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map(|c| c.state_json())
+        .unwrap_or_else(|| "{}".into());
     CString::new(json).unwrap_or_default().into_raw()
 }
 

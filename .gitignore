@@ -2,7 +2,8 @@ target/
 Diktation.app/
 assets/AppIcon.iconset/
 dist/
-
 .DS_Store
-__pycache__/
-/.notary-profile
+.notary-profile
+.claude/
+**/__pycache__/
+*.pyc

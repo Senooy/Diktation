@@ -126,6 +126,25 @@ pub fn recording_chunk(offset: usize, count: usize) -> Option<Vec<f32>> {
     b.samples.get(offset..offset.checked_add(count)?).map(<[f32]>::to_vec)
 }
 
+/// Copie les échantillons capturés à partir de `offset` sans interrompre
+/// l'enregistrement (utilisé pour le découpage en arrière-plan pendant les
+/// longues dictées mains libres).
+pub fn peek_from(offset: usize) -> Vec<f32> {
+    let Some(m) = MIC.get() else { return Vec::new() };
+    let b = m.buf.lock().unwrap();
+    if !b.capturing || offset >= b.samples.len() {
+        return Vec::new();
+    }
+    b.samples[offset..].to_vec()
+}
+
+/// Nombre total d'échantillons actuellement capturés dans la session en cours.
+pub fn captured_len() -> usize {
+    let Some(m) = MIC.get() else { return 0 };
+    let b = m.buf.lock().unwrap();
+    if b.capturing { b.samples.len() } else { 0 }
+}
+
 /// Fin de la dictée : rend l'audio. Le flux reste actif `linger`, puis
 /// repasse en pause.
 pub fn finish(linger: Duration) -> Vec<f32> {
@@ -214,8 +233,11 @@ fn run(mic: Arc<Mic>, rx: Receiver<Cmd>) {
         match cmd {
             Ok(Cmd::Arm { at, press }) => {
                 pause_at = Some(Instant::now() + ARM_TIMEOUT);
-                if open.as_ref().is_some_and(|o| o.playing) && !mic.broken.load(Ordering::SeqCst) {
-                    // Déjà actif (fin de dictée récente) : le son est là tout de suite.
+                let device = target();
+                let broken = mic.broken.load(Ordering::SeqCst);
+                let same_device = open.as_ref().is_some_and(|o| o.device == device);
+                if same_device && open.as_ref().is_some_and(|o| o.playing) && !broken {
+                    // Déjà actif sur le bon micro (fin de dictée récente) : le son est là tout de suite.
                     if press {
                         mic.first_ms.store(0, Ordering::Relaxed);
                     }
@@ -223,8 +245,7 @@ fn run(mic: Arc<Mic>, rx: Receiver<Cmd>) {
                 }
                 *mic.armed_at.lock().unwrap() = at;
                 mic.first_ms.store(u64::MAX, Ordering::Relaxed);
-                let device = target();
-                let mut stale = mic.broken.load(Ordering::SeqCst) || open.as_ref().is_none_or(|o| o.device != device);
+                let mut stale = broken || !same_device;
                 if !stale && let Some(o) = open.as_mut() {
                     match o.stream.play() {
                         Ok(()) => o.playing = true,

@@ -1,9 +1,9 @@
-#!/bin/sh
+#!/bin/bash
 # Compile le cœur Rust (bibliothèque statique), l'app Swift qui le lie et
 # l'outil Apple Intelligence, emballe le tout dans Diktation.app et le signe.
 # La signature (certificat Developer ID s'il existe, sinon ad hoc) garde
 # les autorisations Micro et Accessibilité d'un build à l'autre.
-set -eu
+set -euo pipefail
 cd "$(dirname "$0")"
 VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
 export PATH="$HOME/.rustup/toolchains/stable-aarch64-apple-darwin/bin:$PATH"
@@ -11,7 +11,7 @@ export MACOSX_DEPLOYMENT_TARGET=14.0
 export CMAKE_OSX_DEPLOYMENT_TARGET=14.0
 SPARKLE_ROOT=$(./scripts/fetch-sparkle.sh)
 cargo build --release --locked
-# Bibliothèques système demandées par le cœur (whisper.cpp/Metal, cpal,
+# Bibliothèques système demandées par le cœur (MLX/Metal, sherpa-onnx, cpal,
 # objc2) : `cargo rustc --release --lib --crate-type staticlib -- --print native-static-libs`.
 LIBS="-framework AppKit -framework CoreGraphics -framework QuartzCore -framework Foundation \
   -framework CoreFoundation -framework Accelerate -framework Metal -framework MetalKit \

@@ -76,7 +76,9 @@ final class PillPanel {
     /// Bas de l'écran où se trouve la souris, au-dessus du Dock.
     private func place() {
         let mouse = NSEvent.mouseLocation
-        let screen = NSScreen.screens.first { $0.frame.contains(mouse) } ?? NSScreen.main ?? NSScreen.screens[0]
+        guard let screen = NSScreen.screens.first(where: { $0.frame.contains(mouse) }) ?? NSScreen.main ?? NSScreen.screens.first else {
+            return
+        }
         let visible = screen.visibleFrame
         let size = panel.frame.size
         panel.setFrameOrigin(NSPoint(x: visible.midX - size.width / 2, y: visible.minY + 10))
@@ -263,10 +265,14 @@ struct Waveform: View {
     }
 }
 
-/// Icône de l'app au premier plan au début de l'écoute (mise en cache).
+/// Icône de l'app au premier plan au début de l'écoute (mise en cache bornée).
 struct AppIcon: View {
     let bundleId: String
-    private static var cache: [String: NSImage] = [:]
+    @MainActor private static let cache: NSCache<NSString, NSImage> = {
+        let c = NSCache<NSString, NSImage>()
+        c.countLimit = 64
+        return c
+    }()
 
     var body: some View {
         Group {
@@ -284,10 +290,11 @@ struct AppIcon: View {
     @MainActor
     private static func icon(for bundleId: String) -> NSImage? {
         guard !bundleId.isEmpty else { return nil }
-        if let image = cache[bundleId] { return image }
+        let key = bundleId as NSString
+        if let image = cache.object(forKey: key) { return image }
         guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleId) else { return nil }
         let image = NSWorkspace.shared.icon(forFile: url.path)
-        cache[bundleId] = image
+        cache.setObject(image, forKey: key)
         return image
     }
 }

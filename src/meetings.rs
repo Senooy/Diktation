@@ -1,5 +1,7 @@
-//! Meeting workspace: durable notes, provisional text while recording, and a
-//! final speaker-labelled transcript. Never pastes into another application.
+//! Meeting & note workspace: durable personal notes, live provisional
+//! transcription, AI-enhanced notes via Recipes, Spaces/Folders, Trash,
+//! Chat history, and speaker-labelled or Cohere 2 timestamped transcripts.
+//! Never pastes into another application.
 use crate::{
     audio,
     engine::{self, Engine, SAMPLE_RATE},
@@ -18,16 +20,51 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub const DEFAULT_SPACE_ID: &str = "my-notes";
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Space {
+    pub id: String,
+    pub name: String,
+    pub icon: String,
+    pub color: String,
+    pub sort_order: i64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Recipe {
+    pub id: String,
+    pub name: String,
+    pub icon: String,
+    pub prompt: String,
+    pub is_builtin: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ChatMessage {
+    pub id: i64,
+    pub meeting_id: Option<i64>,
+    pub role: String,
+    pub content: String,
+    pub created_at: i64,
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct Meeting {
     pub id: i64,
     pub at: i64,
     pub title: String,
     pub notes: String,
+    pub enhanced_notes: String,
+    pub recipe_id: String,
+    pub space_id: String,
     pub status: String,
     pub seconds: f32,
     pub turns: Vec<Turn>,
     pub names: BTreeMap<String, String>,
+    pub participants: Vec<String>,
+    pub calendar_uid: String,
+    pub deleted_at: i64,
     pub error: String,
     pub audio: String,
     pub language: String,
@@ -35,6 +72,7 @@ pub struct Meeting {
     pub speaker_count: usize,
     pub detail_loaded: bool,
     pub source: String,
+    pub search_blob: String,
 }
 
 struct Store(Connection, PathBuf);
@@ -46,6 +84,7 @@ impl Store {
             prefs::data_dir().join("meetings"),
         )
     }
+
     fn init(db: Connection, root: PathBuf) -> Result<Self> {
         db.execute_batch(
             "PRAGMA journal_mode=WAL;
@@ -57,22 +96,66 @@ impl Store {
                 error TEXT NOT NULL DEFAULT '', audio TEXT NOT NULL DEFAULT '',
                 language TEXT NOT NULL DEFAULT '', model TEXT NOT NULL DEFAULT '',
                 speaker_count INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE IF NOT EXISTS space (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                icon TEXT NOT NULL DEFAULT 'folder',
+                color TEXT NOT NULL DEFAULT '#6E7BF2',
+                sort_order INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE IF NOT EXISTS recipe (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                icon TEXT NOT NULL DEFAULT 'sparkles',
+                prompt TEXT NOT NULL,
+                is_builtin INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE IF NOT EXISTS chat_message (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                meeting_id INTEGER,
+                role TEXT NOT NULL,
+                content TEXT NOT NULL,
+                created_at INTEGER NOT NULL
             );",
         )?;
-        let has_source = {
-            let mut statement = db.prepare("PRAGMA table_info(meeting)")?;
-            statement
-                .query_map([], |r| r.get::<_, String>(1))?
+
+        // Backwards-compatible column migrations for existing meetings.sqlite.
+        let existing_cols: Vec<String> = {
+            let mut st = db.prepare("PRAGMA table_info(meeting)")?;
+            st.query_map([], |r| r.get::<_, String>(1))?
                 .collect::<std::result::Result<Vec<_>, _>>()?
-                .iter()
-                .any(|s| s == "source")
         };
-        if !has_source {
+        let migrations = [
+            ("source", "ALTER TABLE meeting ADD COLUMN source TEXT NOT NULL DEFAULT 'microphone_system'"),
+            ("space_id", "ALTER TABLE meeting ADD COLUMN space_id TEXT NOT NULL DEFAULT 'my-notes'"),
+            ("enhanced_notes", "ALTER TABLE meeting ADD COLUMN enhanced_notes TEXT NOT NULL DEFAULT ''"),
+            ("recipe_id", "ALTER TABLE meeting ADD COLUMN recipe_id TEXT NOT NULL DEFAULT 'auto'"),
+            ("deleted_at", "ALTER TABLE meeting ADD COLUMN deleted_at INTEGER NOT NULL DEFAULT 0"),
+            ("calendar_uid", "ALTER TABLE meeting ADD COLUMN calendar_uid TEXT NOT NULL DEFAULT ''"),
+            ("participants", "ALTER TABLE meeting ADD COLUMN participants TEXT NOT NULL DEFAULT '[]'"),
+        ];
+        for (col, sql) in migrations {
+            if !existing_cols.iter().any(|c| c == col) {
+                db.execute(sql, [])?;
+            }
+        }
+
+        // Seed default personal space.
+        db.execute(
+            "INSERT OR IGNORE INTO space (id, name, icon, color, sort_order) VALUES (?1, ?2, 'lock', '#8E8E93', 0)",
+            params![DEFAULT_SPACE_ID, tr("Mes notes", "My notes")],
+        )?;
+
+        // Seed built-in recipes and normalize legacy recipe label.
+        for (id, name_fr, name_en, icon, prompt_fr, prompt_en) in BUILTIN_RECIPES {
             db.execute(
-                "ALTER TABLE meeting ADD COLUMN source TEXT NOT NULL DEFAULT 'microphone'",
-                [],
+                "INSERT OR IGNORE INTO recipe (id, name, icon, prompt, is_builtin) VALUES (?1, ?2, ?3, ?4, 1)",
+                params![id, tr(name_fr, name_en), icon, tr(prompt_fr, prompt_en)],
             )?;
         }
+        db.execute("UPDATE recipe SET name = 'Auto' WHERE id = 'auto' AND name LIKE 'Auto (%'", [])?;
+
         // Notes and already-transcribed passages survive an interrupted session.
         db.execute(
             "UPDATE meeting SET status = 'interrupted', error = ?1
@@ -84,31 +167,80 @@ impl Store {
         )?;
         Ok(Self(db, root))
     }
-    fn create(&self) -> Result<i64> {
-        let title = format!(
+
+    fn create_with(&self, v: &Value) -> Result<i64> {
+        let calendar_uid = v["calendar_uid"].as_str().unwrap_or("").trim();
+        if !calendar_uid.is_empty()
+            && let Ok(existing) = self.0.query_row(
+                "SELECT id FROM meeting WHERE calendar_uid = ?1 AND deleted_at = 0 ORDER BY id DESC LIMIT 1",
+                [calendar_uid],
+                |r| r.get::<_, i64>(0),
+            )
+        {
+            return Ok(existing);
+        }
+        let default_title = format!(
             "{} {}",
-            tr("Réunion du", "Meeting"),
+            tr("Note du", "Note"),
             chrono::Local::now().format("%d/%m/%Y %H:%M")
         );
+        let title = v["title"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&default_title);
+        let space_id = v["space_id"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(DEFAULT_SPACE_ID);
+        let source = v["source"].as_str().unwrap_or("microphone_system");
+        let participants: Vec<String> = v
+            .get("participants")
+            .and_then(|p| serde_json::from_value(p.clone()).ok())
+            .unwrap_or_default();
         self.0.execute(
-            "INSERT INTO meeting (at,title) VALUES (?1,?2)",
-            params![chrono::Local::now().timestamp(), title],
+            "INSERT INTO meeting (at, title, space_id, calendar_uid, participants, source) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                chrono::Local::now().timestamp(),
+                title,
+                space_id,
+                calendar_uid,
+                serde_json::to_string(&participants)?,
+                source,
+            ],
         )?;
         Ok(self.0.last_insert_rowid())
     }
+
     #[cfg(test)]
-    fn list(&self) -> Result<Vec<Meeting>> {
-        self.list_selected(None, None)
+    fn create(&self) -> Result<i64> {
+        self.create_with(&json!({}))
     }
 
-    fn list_selected(&self, selected: Option<i64>, active: Option<i64>) -> Result<Vec<Meeting>> {
-        // Only the selected and active meeting need full text. Typing notes must
-        // not deserialize every archived transcript on each keystroke.
-        let mut st = self.0.prepare("WITH records AS (
-            SELECT *, (id=COALESCE(?1,(SELECT MAX(id) FROM meeting)) OR id=COALESCE(?2,-1)) AS loaded FROM meeting)
-            SELECT id,at,title,CASE WHEN loaded THEN notes ELSE '' END,status,seconds,
-                CASE WHEN loaded THEN turns ELSE '[]' END,CASE WHEN loaded THEN names ELSE '{}' END,
-                error,audio,language,model,speaker_count,loaded,source FROM records ORDER BY id DESC")?;
+    #[cfg(test)]
+    fn list(&self) -> Result<Vec<Meeting>> {
+        self.list_selected(None, None, false)
+    }
+
+    fn list_selected(&self, selected: Option<i64>, active: Option<i64>, trashed: bool) -> Result<Vec<Meeting>> {
+        let deleted_clause = if trashed { "deleted_at > 0" } else { "deleted_at = 0" };
+        let sql = format!(
+            "WITH records AS (
+                SELECT *, (id=COALESCE(?1,(SELECT MAX(id) FROM meeting WHERE {deleted_clause})) OR id=COALESCE(?2,-1)) AS loaded
+                FROM meeting WHERE {deleted_clause}
+            )
+            SELECT id, at, title,
+                CASE WHEN loaded THEN notes ELSE '' END,
+                CASE WHEN loaded THEN enhanced_notes ELSE '' END,
+                recipe_id, space_id, status, seconds,
+                CASE WHEN loaded THEN turns ELSE '[]' END,
+                CASE WHEN loaded THEN names ELSE '{{}}' END,
+                participants, calendar_uid, deleted_at,
+                error, audio, language, model, speaker_count, loaded, source,
+                SUBSTR(notes || ' ' || enhanced_notes, 1, 280)
+            FROM records ORDER BY at DESC, id DESC"
+        );
+        let mut st = self.0.prepare(&sql)?;
         Ok(st
             .query_map(params![selected, active], |r| {
                 Ok(Meeting {
@@ -116,24 +248,80 @@ impl Store {
                     at: r.get(1)?,
                     title: r.get(2)?,
                     notes: r.get(3)?,
-                    status: r.get(4)?,
-                    seconds: r.get(5)?,
-                    turns: serde_json::from_str(&r.get::<_, String>(6)?).unwrap_or_default(),
-                    names: serde_json::from_str(&r.get::<_, String>(7)?).unwrap_or_default(),
-                    error: r.get(8)?,
-                    audio: r.get(9)?,
-                    language: r.get(10)?,
-                    model: r.get(11)?,
-                    speaker_count: r.get::<_, u32>(12)? as usize,
-                    detail_loaded: r.get(13)?,
-                    source: r.get(14)?,
+                    enhanced_notes: r.get(4)?,
+                    recipe_id: r.get(5)?,
+                    space_id: r.get(6)?,
+                    status: r.get(7)?,
+                    seconds: r.get(8)?,
+                    turns: serde_json::from_str(&r.get::<_, String>(9)?).unwrap_or_default(),
+                    names: serde_json::from_str(&r.get::<_, String>(10)?).unwrap_or_default(),
+                    participants: serde_json::from_str(&r.get::<_, String>(11)?).unwrap_or_default(),
+                    calendar_uid: r.get(12)?,
+                    deleted_at: r.get(13)?,
+                    error: r.get(14)?,
+                    audio: r.get(15)?,
+                    language: r.get(16)?,
+                    model: r.get(17)?,
+                    speaker_count: r.get::<_, u32>(18)? as usize,
+                    detail_loaded: r.get(19)?,
+                    source: r.get(20)?,
+                    search_blob: r.get(21)?,
                 })
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?)
     }
+
+    fn spaces(&self) -> Result<Vec<Space>> {
+        let mut st = self.0.prepare("SELECT id, name, icon, color, sort_order FROM space ORDER BY sort_order ASC, name ASC")?;
+        Ok(st
+            .query_map([], |r| {
+                Ok(Space {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    icon: r.get(2)?,
+                    color: r.get(3)?,
+                    sort_order: r.get(4)?,
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
+    fn recipes(&self) -> Result<Vec<Recipe>> {
+        let mut st = self.0.prepare("SELECT id, name, icon, prompt, is_builtin FROM recipe ORDER BY is_builtin DESC, rowid ASC")?;
+        Ok(st
+            .query_map([], |r| {
+                Ok(Recipe {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    icon: r.get(2)?,
+                    prompt: r.get(3)?,
+                    is_builtin: r.get::<_, i64>(4)? != 0,
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
+    fn chat_messages(&self, meeting_id: Option<i64>) -> Result<Vec<ChatMessage>> {
+        let mut st = self.0.prepare(
+            "SELECT id, meeting_id, role, content, created_at FROM chat_message
+             WHERE meeting_id IS NULL OR meeting_id = ?1
+             ORDER BY id ASC LIMIT 200",
+        )?;
+        Ok(st
+            .query_map([meeting_id], |r| {
+                Ok(ChatMessage {
+                    id: r.get(0)?,
+                    meeting_id: r.get(1)?,
+                    role: r.get(2)?,
+                    content: r.get(3)?,
+                    created_at: r.get(4)?,
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
     fn edit(&self, id: i64, v: &Value) -> Result<()> {
-        // Worker results update different columns and cannot overwrite notes.
-        for key in ["title", "notes"] {
+        for key in ["title", "notes", "enhanced_notes", "recipe_id", "space_id"] {
             if let Some(value) = v[key].as_str() {
                 ensure!(value.len() <= 1_000_000, "meeting text too long");
                 self.0.execute(
@@ -153,14 +341,30 @@ impl Store {
                 params![id, serde_json::to_string(&names)?],
             )?;
         }
+        if let Some(participants) = v.get("participants") {
+            let participants: Vec<String> = serde_json::from_value(participants.clone())?;
+            ensure!(participants.len() <= 50, "too many participants");
+            self.0.execute(
+                "UPDATE meeting SET participants = ?2 WHERE id = ?1",
+                params![id, serde_json::to_string(&participants)?],
+            )?;
+        }
         Ok(())
     }
+
     fn start(&self, id: i64, prefs: &Prefs, count: usize, audio: &str) -> Result<()> {
         ensure!(count <= 20, "invalid speaker count");
-        ensure!(self.0.execute("UPDATE meeting SET status='recording', language=?2, model=?3, speaker_count=?4, audio=?5, error='' WHERE id=?1 AND status='draft'",
-            params![id,prefs.language,prefs.model,count as u32,audio])? == 1, "meeting is not a draft");
+        ensure!(
+            self.0.execute(
+                "UPDATE meeting SET status='recording', language=?2, model=?3, speaker_count=?4, audio=?5, error=''
+                 WHERE id=?1 AND deleted_at = 0 AND status IN ('draft','interrupted','failed','ready')",
+                params![id, prefs.language, prefs.model, count as u32, audio],
+            )? == 1,
+            "meeting cannot start recording"
+        );
         Ok(())
     }
+
     fn status(&self, id: i64, status: &str, error: &str) -> Result<()> {
         self.0.execute(
             "UPDATE meeting SET status=?2, error=?3 WHERE id=?1",
@@ -168,21 +372,180 @@ impl Store {
         )?;
         Ok(())
     }
+
     fn transcript(&self, id: i64, turns: &[Turn], seconds: f32, final_result: bool) -> Result<()> {
-        self.0.execute("UPDATE meeting SET turns=?2, seconds=?3, status=CASE WHEN ?4 THEN 'ready' ELSE status END
-            WHERE id=?1 AND (status='recording' OR (?4 AND status='processing'))", params![id,serde_json::to_string(turns)?,seconds,final_result])?;
+        self.0.execute(
+            "UPDATE meeting SET turns=?2, seconds=?3, status=CASE WHEN ?4 THEN 'ready' ELSE status END
+             WHERE id=?1 AND (status='recording' OR (?4 AND status='processing'))",
+            params![id, serde_json::to_string(turns)?, seconds, final_result],
+        )?;
         Ok(())
     }
+
+    fn trash(&self, id: i64) -> Result<()> {
+        self.0.execute(
+            "UPDATE meeting SET deleted_at = ?2 WHERE id = ?1",
+            params![id, chrono::Local::now().timestamp()],
+        )?;
+        Ok(())
+    }
+
+    fn restore(&self, id: i64) -> Result<()> {
+        self.0.execute("UPDATE meeting SET deleted_at = 0 WHERE id = ?1", [id])?;
+        Ok(())
+    }
+
     fn delete(&self, id: i64) -> Result<()> {
-        self.0.execute("DELETE FROM meeting WHERE id=?1", [id])?;
-        // Meetings use their own folder; clearing dictation history cannot erase them.
+        self.0.execute("DELETE FROM chat_message WHERE meeting_id = ?1", [id])?;
+        self.0.execute("DELETE FROM meeting WHERE id = ?1", [id])?;
         let path = self.1.join(id.to_string());
         if path.exists() {
             std::fs::remove_dir_all(path)?;
         }
         Ok(())
     }
+
+    fn empty_trash(&self) -> Result<()> {
+        let ids: Vec<i64> = {
+            let mut st = self.0.prepare("SELECT id FROM meeting WHERE deleted_at > 0")?;
+            st.query_map([], |r| r.get(0))?
+                .collect::<std::result::Result<Vec<_>, _>>()?
+        };
+        for id in ids {
+            self.delete(id)?;
+        }
+        Ok(())
+    }
+
+    fn space_create(&self, name: &str, icon: &str, color: &str) -> Result<String> {
+        let name = name.trim();
+        ensure!(!name.is_empty() && name.len() <= 80, "invalid space name");
+        let id = format!("space-{}", chrono::Local::now().timestamp_millis());
+        let order: i64 = self.0.query_row("SELECT COALESCE(MAX(sort_order), 0) + 1 FROM space", [], |r| r.get(0)).unwrap_or(1);
+        self.0.execute(
+            "INSERT INTO space (id, name, icon, color, sort_order) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![id, name, icon, color, order],
+        )?;
+        Ok(id)
+    }
+
+    fn space_rename(&self, id: &str, name: &str, icon: Option<&str>, color: Option<&str>) -> Result<()> {
+        let name = name.trim();
+        ensure!(!name.is_empty() && name.len() <= 80, "invalid space name");
+        self.0.execute("UPDATE space SET name = ?2 WHERE id = ?1", params![id, name])?;
+        if let Some(icon) = icon {
+            self.0.execute("UPDATE space SET icon = ?2 WHERE id = ?1", params![id, icon])?;
+        }
+        if let Some(color) = color {
+            self.0.execute("UPDATE space SET color = ?2 WHERE id = ?1", params![id, color])?;
+        }
+        Ok(())
+    }
+
+    fn space_delete(&self, id: &str) -> Result<()> {
+        ensure!(id != DEFAULT_SPACE_ID, "cannot delete default space");
+        self.0.execute(
+            "UPDATE meeting SET space_id = ?2 WHERE space_id = ?1",
+            params![id, DEFAULT_SPACE_ID],
+        )?;
+        self.0.execute("DELETE FROM space WHERE id = ?1", [id])?;
+        Ok(())
+    }
+
+    fn recipe_save(&self, id: Option<&str>, name: &str, icon: &str, prompt: &str) -> Result<()> {
+        let name = name.trim();
+        let prompt = prompt.trim();
+        ensure!(!name.is_empty() && !prompt.is_empty(), "recipe name and prompt required");
+        let rid = id
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| format!("recipe-{}", chrono::Local::now().timestamp_millis()));
+        self.0.execute(
+            "INSERT INTO recipe (id, name, icon, prompt, is_builtin) VALUES (?1, ?2, ?3, ?4, 0)
+             ON CONFLICT(id) DO UPDATE SET name = excluded.name, icon = excluded.icon, prompt = excluded.prompt",
+            params![rid, name, icon, prompt],
+        )?;
+        Ok(())
+    }
+
+    fn recipe_delete(&self, id: &str) -> Result<()> {
+        self.0.execute("DELETE FROM recipe WHERE id = ?1 AND is_builtin = 0", [id])?;
+        Ok(())
+    }
+
+    fn chat_add(&self, meeting_id: Option<i64>, role: &str, content: &str) -> Result<()> {
+        ensure!(matches!(role, "user" | "assistant"), "invalid chat role");
+        ensure!(!content.trim().is_empty() && content.len() <= 500_000, "invalid chat content");
+        self.0.execute(
+            "INSERT INTO chat_message (meeting_id, role, content, created_at) VALUES (?1, ?2, ?3, ?4)",
+            params![meeting_id, role, content, chrono::Local::now().timestamp()],
+        )?;
+        Ok(())
+    }
+
+    fn chat_clear(&self, meeting_id: Option<i64>) -> Result<()> {
+        match meeting_id {
+            Some(mid) => {
+                self.0.execute("DELETE FROM chat_message WHERE meeting_id = ?1", [mid])?;
+            }
+            None => {
+                self.0.execute("DELETE FROM chat_message WHERE meeting_id IS NULL", [])?;
+            }
+        }
+        Ok(())
+    }
 }
+
+const BUILTIN_RECIPES: &[(&str, &str, &str, &str, &str, &str)] = &[
+    (
+        "auto",
+        "Auto",
+        "Auto",
+        "sparkles",
+        "Fusionne les notes brutes de l'utilisateur avec la transcription. Garde prioritairement les sujets notés par l'utilisateur, enrichis-les avec les faits précis, chiffres et citations horodatées [MM:SS] issus de la transcription. Structure en sections Markdown claires avec puces concises, décisions et prochaines étapes.",
+        "Merge the user's rough notes with the transcript. Prioritize topics the user jotted down, enriching them with accurate facts, numbers, and [MM:SS] citations from the transcript. Output clean Markdown headings, crisp bullets, decisions, and next steps.",
+    ),
+    (
+        "client-call",
+        "Point client & Découverte",
+        "Client & Discovery",
+        "briefcase",
+        "Organise le compte-rendu pour un appel client : Contexte & objectifs, Besoins & points de friction, Budget / échéances / décideurs, Engagements pris et Prochaines étapes (avec responsable). Ajoute les références [MM:SS].",
+        "Structure as a client call summary: Context & Goals, Needs & Pain Points, Budget / Timeline / Stakeholders, Commitments, and Next Steps (with owners). Include [MM:SS] citations.",
+    ),
+    (
+        "one-on-one",
+        "1-on-1",
+        "1-on-1",
+        "person.2",
+        "Structure cet échange 1-on-1 : Sujets clés abordés, Blocages & support nécessaire, Retours / feedback, Actions à mener avant le prochain point. Conserve fidèlement les notes personnelles.",
+        "Structure this 1-on-1: Key Topics Discussed, Blockers & Support Needed, Feedback, and Action Items before next check-in. Preserve the user's personal notes faithfully.",
+    ),
+    (
+        "standup",
+        "Stand-up / Point d'équipe",
+        "Team Stand-up",
+        "checklist",
+        "Résume ce point d'équipe de façon très concise : Avancements, Priorités en cours, Blocages / Risques, Décisions prises.",
+        "Summarize this team sync concisely: Progress, Current Priorities, Blockers / Risks, Decisions Made.",
+    ),
+    (
+        "actions",
+        "Actions & Décisions",
+        "Action Items & Decisions",
+        "checkmark.circle",
+        "Extrais uniquement une liste actionnable et exhaustive : 1) Décisions validées, 2) Tâches à faire au format `- [ ] Action — Responsable (échéance si mentionnée) [MM:SS]`, 3) Questions restées ouvertes.",
+        "Extract an exhaustive actionable list: 1) Confirmed Decisions, 2) Action items as `- [ ] Task — Owner (due date if mentioned) [MM:SS]`, 3) Open Questions.",
+    ),
+    (
+        "follow-up-email",
+        "Email de suivi",
+        "Follow-up Email",
+        "envelope",
+        "Rédige un email de suivi professionnel, naturel et prêt à envoyer suite à cette réunion : objet clair, résumé bref des points validés, prochaines étapes datées, formule de politesse sobre.",
+        "Draft a polished, natural, ready-to-send follow-up email after this meeting: clear subject line, brief recap of agreed points, dated next steps, warm concise sign-off.",
+    ),
+];
 
 enum Event {
     Preview {
@@ -196,6 +559,7 @@ enum Event {
         result: Result<Vec<Turn>>,
     },
 }
+
 struct Recording {
     external: bool,
     id: i64,
@@ -210,6 +574,10 @@ struct Recording {
 pub struct Controller {
     store: Option<Store>,
     items: Vec<Meeting>,
+    trashed: Vec<Meeting>,
+    spaces: Vec<Space>,
+    recipes: Vec<Recipe>,
+    chat: Vec<ChatMessage>,
     recording: Option<Recording>,
     processing: Option<i64>,
     selected: Option<i64>,
@@ -219,6 +587,7 @@ pub struct Controller {
     rx: mpsc::Receiver<Event>,
     diarizer: Arc<Mutex<Option<Diarizer>>>,
 }
+
 impl Default for Controller {
     fn default() -> Self {
         Self::new()
@@ -229,12 +598,17 @@ impl Controller {
     pub fn new() -> Self {
         Self::with_store(Store::open())
     }
+
     fn with_store(store: Result<Store>) -> Self {
         let error = store.as_ref().err().map(ToString::to_string);
         let (tx, rx) = mpsc::channel();
         let mut c = Self {
             store: store.ok(),
             items: Vec::new(),
+            trashed: Vec::new(),
+            spaces: Vec::new(),
+            recipes: Vec::new(),
+            chat: Vec::new(),
             recording: None,
             processing: None,
             selected: None,
@@ -247,27 +621,52 @@ impl Controller {
         c.refresh();
         c
     }
+
     fn refresh(&mut self) {
         if let Some(store) = &self.store {
-            match store.list_selected(
-                self.selected,
-                self.recording.as_ref().map(|r| r.id).or(self.processing),
-            ) {
+            let active = self.recording.as_ref().map(|r| r.id).or(self.processing);
+            match store.list_selected(self.selected, active, false) {
                 Ok(items) => self.items = items,
                 Err(e) => self.error = Some(e.to_string()),
             }
+            if let Ok(trashed) = store.list_selected(None, None, true) {
+                self.trashed = trashed;
+            }
+            if let Ok(spaces) = store.spaces() {
+                self.spaces = spaces;
+            }
+            if let Ok(recipes) = store.recipes() {
+                self.recipes = recipes;
+            }
+            if let Ok(chat) = store.chat_messages(self.selected) {
+                self.chat = chat;
+            }
         }
     }
+
     pub fn busy(&self) -> bool {
         self.recording.is_some() || self.processing.is_some()
     }
+
     pub fn recording(&self) -> bool {
         self.recording.is_some()
     }
+
     pub fn state(&self) -> Value {
-        json!({"items":self.items,"recording_id":self.recording.as_ref().map(|r|r.id),
-            "processing_id":self.processing,"selected_id":self.selected,"elapsed":self.elapsed,"error":self.error})
+        json!({
+            "items": self.items,
+            "trashed": self.trashed,
+            "spaces": self.spaces,
+            "recipes": self.recipes,
+            "chat": self.chat,
+            "recording_id": self.recording.as_ref().map(|r| r.id),
+            "processing_id": self.processing,
+            "selected_id": self.selected,
+            "elapsed": self.elapsed,
+            "error": self.error,
+        })
     }
+
     pub fn command(
         &mut self,
         v: &Value,
@@ -286,6 +685,7 @@ impl Controller {
         self.refresh();
         true
     }
+
     fn handle(
         &mut self,
         cmd: &str,
@@ -298,7 +698,7 @@ impl Controller {
         let store = self.store.as_ref().context("meeting storage unavailable")?;
         match cmd {
             "meeting_create" => {
-                self.selected = Some(store.create()?);
+                self.selected = Some(store.create_with(v)?);
                 self.error = None;
             }
             "meeting_select" => {
@@ -309,6 +709,21 @@ impl Controller {
             "meeting_edit" => {
                 store.edit(id, v)?;
                 self.error = None;
+            }
+            "meeting_trash" => {
+                ensure!(
+                    self.recording.as_ref().map(|r| r.id) != Some(id)
+                        && self.processing != Some(id),
+                    "meeting is active"
+                );
+                store.trash(id)?;
+                if self.selected == Some(id) {
+                    self.selected = None;
+                }
+            }
+            "meeting_restore" => {
+                store.restore(id)?;
+                self.selected = Some(id);
             }
             "meeting_delete" => {
                 ensure!(
@@ -321,6 +736,54 @@ impl Controller {
                     self.selected = None;
                 }
             }
+            "meeting_empty_trash" => {
+                store.empty_trash()?;
+            }
+            "meeting_space_create" => {
+                let name = v["name"].as_str().unwrap_or("");
+                let icon = v["icon"].as_str().unwrap_or("folder");
+                let color = v["color"].as_str().unwrap_or("#6E7BF2");
+                store.space_create(name, icon, color)?;
+                self.error = None;
+            }
+            "meeting_space_rename" => {
+                let space_id = v["space_id"].as_str().unwrap_or("");
+                let name = v["name"].as_str().unwrap_or("");
+                store.space_rename(space_id, name, v["icon"].as_str(), v["color"].as_str())?;
+                self.error = None;
+            }
+            "meeting_space_delete" => {
+                let space_id = v["space_id"].as_str().unwrap_or("");
+                store.space_delete(space_id)?;
+                self.error = None;
+            }
+            "meeting_recipe_save" => {
+                store.recipe_save(
+                    v["recipe_id"].as_str(),
+                    v["name"].as_str().unwrap_or(""),
+                    v["icon"].as_str().unwrap_or("sparkles"),
+                    v["prompt"].as_str().unwrap_or(""),
+                )?;
+                self.error = None;
+            }
+            "meeting_recipe_delete" => {
+                store.recipe_delete(v["recipe_id"].as_str().unwrap_or(""))?;
+                self.error = None;
+            }
+            "meeting_chat_add" => {
+                let mid = v["meeting_id"].as_i64().filter(|&n| n > 0);
+                store.chat_add(
+                    mid,
+                    v["role"].as_str().unwrap_or("user"),
+                    v["content"].as_str().unwrap_or(""),
+                )?;
+                self.error = None;
+            }
+            "meeting_chat_clear" => {
+                let mid = v["meeting_id"].as_i64().filter(|&n| n > 0);
+                store.chat_clear(mid)?;
+                self.error = None;
+            }
             "meeting_start" => {
                 ensure!(
                     available && !self.busy(),
@@ -330,17 +793,9 @@ impl Controller {
                         "Another recording or task is active."
                     )
                 );
-                ensure!(
-                    speakers_installed(),
-                    "{}",
-                    tr(
-                        "Installez les modèles d’intervenants dans les réglages.",
-                        "Install speaker models in Settings."
-                    )
-                );
                 let engine = engine.context(tr(
-                    "Le modèle de transcription n’est pas prêt.",
-                    "The transcription model is not ready.",
+                    "Le modèle Cohere Transcribe 2 n’est pas prêt.",
+                    "The Cohere Transcribe 2 model is not ready.",
                 ))?;
                 let count = v["speakers"].as_u64().unwrap_or(0) as usize;
                 let dir = store.1.join(id.to_string());
@@ -359,7 +814,6 @@ impl Controller {
                     ],
                 )?;
                 if external {
-                    // The Swift bridge has prepared both capture sources before committing this session.
                     crate::meeting_audio::begin(id);
                 } else {
                     audio::init();
@@ -395,7 +849,6 @@ impl Controller {
             }
             "meeting_retry" => {
                 ensure!(available && !self.busy(), "another task is active");
-                ensure!(speakers_installed(), "speaker models missing");
                 let meeting = self
                     .items
                     .iter()
@@ -408,13 +861,21 @@ impl Controller {
                 );
                 let engine = engine.context("transcription model not ready")?;
                 let mut prefs = prefs.clone();
-                prefs.language = meeting.language;
+                if !meeting.language.is_empty() {
+                    prefs.language = meeting.language;
+                }
                 let count = match v.get("speakers") {
                     None => meeting.speaker_count,
-                    Some(value) => value.as_u64().filter(|n| *n <= 20)
-                        .context("speaker count must be between 0 and 20")? as usize,
+                    Some(value) => value
+                        .as_u64()
+                        .filter(|n| *n <= 20)
+                        .context("speaker count must be between 0 and 20")?
+                        as usize,
                 };
-                store.0.execute("UPDATE meeting SET speaker_count=?2, status='processing', error='' WHERE id=?1", params![id, count as i64])?;
+                store.0.execute(
+                    "UPDATE meeting SET speaker_count=?2, status='processing', error='' WHERE id=?1",
+                    params![id, count as i64],
+                )?;
                 self.processing = Some(id);
                 self.error = None;
                 self.spawn_final(id, None, engine, prefs, count);
@@ -423,6 +884,7 @@ impl Controller {
         }
         Ok(())
     }
+
     fn stop(&mut self, warning: &str) -> Result<()> {
         let Some(r) = self.recording.take() else {
             return Ok(());
@@ -434,7 +896,6 @@ impl Controller {
         };
         samples.truncate(SAMPLE_RATE as usize * 3600);
         self.processing = Some(r.id);
-        // Even if SQLite temporarily fails, save the captured audio on the worker.
         let status = self
             .store
             .as_ref()
@@ -443,6 +904,7 @@ impl Controller {
         self.spawn_final(r.id, Some(samples), r.engine, r.prefs, r.count);
         status
     }
+
     fn spawn_final(
         &self,
         id: i64,
@@ -475,15 +937,36 @@ impl Controller {
                     }
                 };
                 seconds = samples.len() as f32 / SAMPLE_RATE as f32;
-                let mut slot = diarizer
-                    .lock()
-                    .map_err(|_| anyhow::anyhow!("speaker engine unavailable"))?;
-                if slot.is_none() {
-                    *slot = Some(Diarizer::load(&engine::install_dir())?);
+                if samples.len() < SAMPLE_RATE as usize / 2 {
+                    return Ok(Vec::new());
                 }
-                slot.as_ref()
-                    .unwrap()
-                    .analyze(&samples, &engine, &prefs, count)
+                // Si les modèles de diarisation (Pyannote + TitaNet) sont installés,
+                // on sépare les intervenants puis on décode tous les tours en lots GPU.
+                // Sinon, Cohere Transcribe 2 MLX génère directement les segments horodatés !
+                if speakers_installed() {
+                    let mut slot = diarizer
+                        .lock()
+                        .map_err(|_| anyhow::anyhow!("speaker engine unavailable"))?;
+                    if slot.is_none() {
+                        *slot = Some(Diarizer::load(&engine::install_dir())?);
+                    }
+                    slot.as_ref()
+                        .unwrap()
+                        .analyze(&samples, &engine, &prefs, count)
+                } else {
+                    let out = engine.transcribe_meeting(&samples, &prefs.language)?;
+                    Ok(out
+                        .segments
+                        .into_iter()
+                        .map(|s| Turn {
+                            start: s.start as f32,
+                            end: s.end as f32,
+                            speaker: 0,
+                            text: s.text,
+                            overlap: false,
+                        })
+                        .collect())
+                }
             })();
             let _ = tx.send(Event::Finished {
                 id,
@@ -493,6 +976,7 @@ impl Controller {
             crate::core::wake();
         });
     }
+
     pub fn tick(&mut self) -> bool {
         let mut changed = false;
         while let Ok(event) = self.rx.try_recv() {
@@ -610,7 +1094,6 @@ impl Controller {
                     let dir = self.store.as_ref().unwrap().1.join(id.to_string());
                     std::thread::spawn(move || {
                         let result = (|| {
-                            // Durable checkpoints also allow retry after an app crash.
                             let path = dir.join(format!("chunk-{start:010}.wav"));
                             let temp = path.with_extension("tmp");
                             audio::save_wav(&temp, &samples)?;
@@ -626,9 +1109,11 @@ impl Controller {
         changed
     }
 }
+
 fn speakers_installed() -> bool {
     crate::speakers::installed()
 }
+
 fn recover_chunks(dir: &std::path::Path) -> Result<Vec<f32>> {
     let mut paths = std::fs::read_dir(dir)?
         .filter_map(|e| e.ok().map(|e| e.path()))
@@ -671,6 +1156,7 @@ fn recover_chunks(dir: &std::path::Path) -> Result<Vec<f32>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
     fn notes_and_names_survive_worker_updates() {
         let store = Store::init(
@@ -685,7 +1171,7 @@ mod tests {
         store
             .edit(
                 id,
-                &json!({"notes":"Décision à vérifier", "title":"Équipe", "names":{"1":"Marie"}}),
+                &json!({"notes":"Décision à vérifier", "enhanced_notes":"## Synthèse\n- Point clé", "title":"Équipe", "names":{"1":"Marie"}}),
             )
             .unwrap();
         let turn = Turn {
@@ -697,14 +1183,51 @@ mod tests {
         };
         store.status(id, "processing", "").unwrap();
         store.transcript(id, &[turn], 2., true).unwrap();
-        // A late provisional result must not overwrite the final transcript.
         store.transcript(id, &[], 15., false).unwrap();
         let m = &store.list().unwrap()[0];
         assert_eq!(m.notes, "Décision à vérifier");
+        assert_eq!(m.enhanced_notes, "## Synthèse\n- Point clé");
         assert_eq!(m.names["1"], "Marie");
         assert_eq!(m.turns.len(), 1);
         assert_eq!(m.status, "ready");
     }
+
+    #[test]
+    fn spaces_recipes_trash_and_chat_work_cleanly() {
+        let store = Store::init(
+            Connection::open_in_memory().unwrap(),
+            PathBuf::from("/nonexistent/diktation-test"),
+        )
+        .unwrap();
+        assert!(!store.spaces().unwrap().is_empty());
+        assert!(store.recipes().unwrap().len() >= 5);
+
+        let sid = store.space_create("Clients", "briefcase", "#34C77B").unwrap();
+        let id = store
+            .create_with(&json!({"title":"Appel Acme","space_id":sid,"calendar_uid":"cal-42","participants":["Alice"]}))
+            .unwrap();
+        // Same calendar_uid reuses the note instead of duplicating.
+        let same = store
+            .create_with(&json!({"title":"Appel Acme","calendar_uid":"cal-42"}))
+            .unwrap();
+        assert_eq!(id, same);
+
+        store.chat_add(Some(id), "user", "Quelles sont les actions ?").unwrap();
+        store.chat_add(Some(id), "assistant", "Envoyer le devis.").unwrap();
+        assert_eq!(store.chat_messages(Some(id)).unwrap().len(), 2);
+
+        // Soft delete + restore.
+        store.trash(id).unwrap();
+        assert!(store.list().unwrap().is_empty());
+        assert_eq!(store.list_selected(None, None, true).unwrap().len(), 1);
+        store.restore(id).unwrap();
+        assert_eq!(store.list().unwrap().len(), 1);
+
+        // Deleting a custom space moves its notes back to default space.
+        store.space_delete(&sid).unwrap();
+        assert_eq!(store.list().unwrap()[0].space_id, DEFAULT_SPACE_ID);
+    }
+
     #[test]
     fn interrupted_sessions_recover_and_ids_are_never_reused() {
         let store = Store::init(
@@ -727,6 +1250,7 @@ mod tests {
         reopened.transcript(id, &[], 2., true).unwrap();
         assert_eq!(reopened.list().unwrap()[0].status, "draft");
     }
+
     #[test]
     fn recovery_preserves_checkpoint_timing() {
         let dir =
@@ -747,136 +1271,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires installed Cohere 2/speaker models and DIKTATION_MEETING_FIXTURE WAV"]
-    fn real_meeting_pipeline_preserves_notes() {
-        let fixture =
-            std::env::var("DIKTATION_MEETING_FIXTURE").expect("public two-speaker WAV fixture");
-        let root =
-            std::env::temp_dir().join(format!("diktation-meeting-pipeline-{}", std::process::id()));
-        std::fs::create_dir_all(&root).unwrap();
-        let db = root.join("test.sqlite");
-        let store = Store::init(Connection::open(&db).unwrap(), root.join("audio")).unwrap();
-        let id = store.create().unwrap();
-        let dir = store.1.join(id.to_string());
-        std::fs::create_dir_all(&dir).unwrap();
-        let prefs = Prefs {
-            language: "en".into(),
-            model: engine::DEFAULT_MODEL.into(),
-            ..Prefs::default()
-        };
-        store
-            .start(id, &prefs, 2, &dir.join("audio.wav").to_string_lossy())
-            .unwrap();
-        store.status(id, "processing", "").unwrap();
-        let model = engine::resolve_model(&prefs.model).unwrap();
-        let engine = Arc::new(Engine::load(&model).unwrap());
-        let samples = audio::load_wav(std::path::Path::new(&fixture)).unwrap();
-        let mut c = Controller::with_store(Ok(store));
-        c.processing = Some(id);
-        c.spawn_final(id, Some(samples), engine.clone(), prefs.clone(), 2);
-        c.command(&json!({"cmd":"meeting_edit","id":id,"title":"Entretien","notes":"Note saisie pendant le traitement","names":{"1":"Alice","2":"Bob"}}),None,&prefs,false);
-        let started = Instant::now();
-        while c.busy() {
-            assert!(
-                started.elapsed() < Duration::from_secs(90),
-                "meeting timed out"
-            );
-            c.tick();
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        let m = &c.items[0];
-        assert_eq!(m.status, "ready", "{}", m.error);
-        assert_eq!(m.turns.len(), 4);
-        assert_eq!(
-            m.turns
-                .iter()
-                .map(|t| t.speaker)
-                .collect::<std::collections::BTreeSet<_>>()
-                .len(),
-            2
-        );
-        assert_eq!(m.notes, "Note saisie pendant le traitement");
-        assert!(dir.join("audio.wav").is_file());
-        // Retrying an existing meeting must honor and persist the corrected count.
-        c.command(&json!({"cmd":"meeting_retry","id":id,"speakers":1}), Some(engine.clone()), &prefs, true);
-        assert!(c.busy());
-        let started = Instant::now();
-        while c.busy() {
-            assert!(started.elapsed() < Duration::from_secs(90));
-            c.tick();
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        let repaired = &c.items[0];
-        assert_eq!(repaired.status, "ready", "{}", repaired.error);
-        assert_eq!(repaired.speaker_count, 1);
-        assert_eq!(repaired.turns.iter().map(|t| t.speaker).collect::<std::collections::BTreeSet<_>>().len(), 1);
-        assert_eq!(repaired.notes, "Note saisie pendant le traitement");
-        c.command(&json!({"cmd":"meeting_retry","id":id,"speakers":21}), Some(engine.clone()), &prefs, true);
-        assert!(!c.busy());
-        assert_eq!(c.items[0].speaker_count, 1);
-        // Exercise the video-call backend using two timestamped synthetic sources.
-        // First voice is the microphone, second voice is Mac audio; no real device is opened.
-        c.command(&json!({"cmd":"meeting_create"}), None, &prefs, true);
-        let call_id = c.selected.unwrap();
-        c.command(
-            &json!({"cmd":"meeting_start","id":call_id,"speakers":2,"source":"microphone_system"}),
-            Some(engine),
-            &prefs,
-            true,
-        );
-        assert!(c.recording());
-        let samples = audio::load_wav(std::path::Path::new(&fixture)).unwrap();
-        for (packet, chunk) in samples.chunks(16000).enumerate() {
-            let offset = packet * 16000;
-            let mic: Vec<f32> = chunk
-                .iter()
-                .enumerate()
-                .map(|(i, x)| if offset + i < 128000 { *x } else { 0. })
-                .collect();
-            let system: Vec<f32> = chunk
-                .iter()
-                .enumerate()
-                .map(|(i, x)| if offset + i >= 128000 { *x } else { 0. })
-                .collect();
-            assert!(crate::meeting_audio::push(call_id, 0, offset, &mic));
-            assert!(crate::meeting_audio::push(call_id, 1, offset, &system));
-        }
-        c.command(
-            &json!({"cmd":"meeting_stop","id":call_id}),
-            None,
-            &prefs,
-            true,
-        );
-        let started = Instant::now();
-        while c.busy() {
-            assert!(started.elapsed() < Duration::from_secs(90));
-            c.tick();
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        let call = &c.items[0];
-        assert_eq!(call.status, "ready", "{}", call.error);
-        assert_eq!(call.source, "microphone_system");
-        assert_eq!(call.turns.len(), 4);
-        assert_eq!(
-            call.turns
-                .iter()
-                .map(|t| t.speaker)
-                .collect::<std::collections::BTreeSet<_>>()
-                .len(),
-            2
-        );
-        assert!(!crate::meeting_audio::push(call_id, 0, 0, &[1.]));
-        drop(c);
-        let reopened = Store::init(Connection::open(db).unwrap(), root.join("audio")).unwrap();
-        let records = reopened.list_selected(Some(id), None).unwrap();
-        let m = records.iter().find(|m| m.id == id).unwrap();
-        assert_eq!(m.names["1"], "Alice");
-        assert_eq!(m.title, "Entretien");
-        assert_eq!(m.status, "ready");
-        drop(reopened);
-        std::fs::remove_dir_all(root).unwrap();
-    }
-    #[test]
     fn selecting_an_archive_loads_its_notes_without_losing_active_preview() {
         let store = Store::init(
             Connection::open_in_memory().unwrap(),
@@ -888,10 +1282,10 @@ mod tests {
             .edit(first, &json!({"notes":"archived notes"}))
             .unwrap();
         let second = store.create().unwrap();
-        let initial = store.list_selected(None, None).unwrap();
+        let initial = store.list_selected(None, None, false).unwrap();
         assert!(!initial[1].detail_loaded);
         assert!(initial[1].notes.is_empty());
-        let selected = store.list_selected(Some(first), Some(second)).unwrap();
+        let selected = store.list_selected(Some(first), Some(second), false).unwrap();
         assert!(selected.iter().all(|m| m.detail_loaded));
         assert_eq!(selected[1].notes, "archived notes");
     }

@@ -128,6 +128,13 @@ struct Prefs: Decodable, Equatable {
     var rewrite = true
     var command = true
     var microphone = ""
+    var theme = "dark"
+    var ai_provider = "auto"
+    var ai_model = ""
+    var ai_endpoint = "http://127.0.0.1:11434"
+    var apple_calendar_enabled = true
+    var google_calendar_ics = ""
+    var show_nub = true
 
     init() {}
 
@@ -148,12 +155,46 @@ struct Prefs: Decodable, Equatable {
         rewrite = get(.rewrite, true)
         command = get(.command, true)
         microphone = get(.microphone, "")
+        theme = get(.theme, "dark")
+        ai_provider = get(.ai_provider, "auto")
+        ai_model = get(.ai_model, "")
+        ai_endpoint = get(.ai_endpoint, "http://127.0.0.1:11434")
+        apple_calendar_enabled = get(.apple_calendar_enabled, true)
+        google_calendar_ics = get(.google_calendar_ics, "")
+        show_nub = get(.show_nub, true)
     }
 
     enum Key: String, CodingKey {
         case language, model, dictionary, replacements, snippets, remove_fillers, voice_commands, sounds,
-             keep_audio, auto_delete, restore_clipboard, rewrite, command, microphone
+             keep_audio, auto_delete, restore_clipboard, rewrite, command, microphone,
+             theme, ai_provider, ai_model, ai_endpoint, apple_calendar_enabled, google_calendar_ics, show_nub
     }
+}
+
+struct SpaceEntry: Decodable, Equatable, Identifiable, Sendable {
+    let id: String
+    let name: String
+    let icon: String
+    let color: String
+    let sort_order: Int
+}
+
+struct RecipeEntry: Decodable, Equatable, Identifiable, Sendable {
+    let id: String
+    let name: String
+    let icon: String
+    let prompt: String
+    let is_builtin: Bool
+}
+
+struct ChatMessageEntry: Decodable, Equatable, Identifiable, Sendable {
+    let id: Int64
+    let meeting_id: Int64?
+    let role: String
+    let content: String
+    let created_at: Int64
+
+    var date: Date { Date(timeIntervalSince1970: Double(created_at)) }
 }
 
 struct MeetingEntry: Decodable, Equatable, Identifiable {
@@ -161,10 +202,16 @@ struct MeetingEntry: Decodable, Equatable, Identifiable {
     let at: Int64
     let title: String
     let notes: String
+    let enhanced_notes: String
+    let recipe_id: String
+    let space_id: String
     let status: String
     let seconds: Double
     let turns: [SpeakerTurn]
     let names: [String: String]
+    let participants: [String]
+    let calendar_uid: String
+    let deleted_at: Int64
     let error: String
     let audio: String
     let language: String
@@ -172,22 +219,46 @@ struct MeetingEntry: Decodable, Equatable, Identifiable {
     let speaker_count: Int
     let detail_loaded: Bool
     let source: String
+    let search_blob: String
 
     var date: Date { Date(timeIntervalSince1970: Double(at)) }
+    var hasTranscript: Bool { !turns.isEmpty }
+    var hasEnhanced: Bool { !enhanced_notes.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+
     var statusLabel: String {
         switch status {
-        case "draft": tr("À préparer", "Draft")
-        case "recording": tr("Enregistrement", "Recording")
-        case "processing": tr("Identification des intervenants…", "Identifying speakers…")
-        case "ready": tr("Transcription terminée", "Transcript ready")
-        case "interrupted": tr("Session interrompue", "Interrupted")
+        case "draft": tr("Brouillon", "Draft")
+        case "recording": tr("En écoute", "Listening")
+        case "processing": tr("Transcription…", "Transcribing…")
+        case "ready": tr("Prête", "Ready")
+        case "interrupted": tr("Interrompue", "Interrupted")
         default: tr("À reprendre", "Needs retry")
         }
+    }
+
+    func speakerName(for turn: SpeakerTurn) -> String {
+        if turn.speaker == 0 { return tr("Transcription", "Transcript") }
+        let key = String(turn.speaker)
+        if let custom = names[key], !custom.trimmingCharacters(in: .whitespaces).isEmpty {
+            return custom
+        }
+        return turn.label
+    }
+
+    var formattedTranscript: String {
+        turns.map { t in
+            let who = t.speaker > 0 ? "\(speakerName(for: t)): " : ""
+            return "[\(t.time)] \(who)\(t.text)"
+        }.joined(separator: "\n")
     }
 }
 
 struct MeetingsState: Decodable, Equatable {
     var items: [MeetingEntry] = []
+    var trashed: [MeetingEntry] = []
+    var spaces: [SpaceEntry] = []
+    var recipes: [RecipeEntry] = []
+    var chat: [ChatMessageEntry] = []
     var recording_id: Int64?
     var processing_id: Int64?
     var selected_id: Int64?
@@ -314,6 +385,7 @@ final class CoreModel: ObservableObject {
             if s != state {
                 state = s
                 MeetingCapture.shared.reconcile(recordingID: s.meetings.recording_id)
+                FloatingNubController.shared.sync(state: s)
             }
         } catch {
             coreLog.error("Échec décodage AppState : \(error.localizedDescription, privacy: .public)")

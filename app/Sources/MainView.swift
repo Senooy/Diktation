@@ -1,922 +1,997 @@
-// Fenêtre principale : barre latérale sur fond crème, pages sur fond blanc.
+// Interface principale Diktation :
+// - Barre latérale escamotable (#1C1C1D) : Accueil, Chat, Dictée, Espaces, barre d'outils basse
+// - Canvas centré (#232324) : « À venir » (Apple Calendar + Google Agenda), fil chronologique des notes,
+//   barre flottante « Poser une question », éditeur Markdown + IA, Corbeille et recherche ⌘K.
 
 import AppKit
 import SwiftUI
 
-enum Page: String, CaseIterable, Identifiable {
-    case home, meetings, history, dictionary, snippets, style, settings
-    var id: String { rawValue }
-
-    var label: String {
-        switch self {
-        case .home: tr("Accueil", "Home")
-        case .meetings: tr("Réunions", "Meetings")
-        case .history: tr("Historique", "History")
-        case .dictionary: tr("Dictionnaire", "Dictionary")
-        case .snippets: tr("Raccourcis vocaux", "Voice shortcuts")
-        case .style: tr("Style", "Style")
-        case .settings: tr("Réglages", "Settings")
-        }
-    }
-
-    var symbol: String {
-        switch self {
-        case .home: "house"
-        case .meetings: "person.3.sequence"
-        case .history: "clock.arrow.circlepath"
-        case .dictionary: "character.book.closed"
-        case .snippets: "text.bubble"
-        case .style: "wand.and.stars"
-        case .settings: "gearshape"
-        }
-    }
+enum NavRoute: Equatable {
+    case home
+    case space(String)
+    case note(Int64)
+    case chat
+    case dictation
+    case recipes
+    case settings
+    case trash
 }
 
 struct MainView: View {
     @EnvironmentObject var core: CoreModel
-    @State private var page: Page = .home
-    @Namespace private var selection
+    @ObservedObject private var cal = CalendarService.shared
+    @ObservedObject private var ai = AIService.shared
+
+    @State private var route: NavRoute = .home
+    @State private var sidebarVisible = true
+    @State private var showQuickSearch = false
+    @State private var showNewSpace = false
+    @State private var newSpaceName = ""
+    @State private var newSpaceIcon = "folder"
+    @State private var newSpaceColor = "#7BA4FF"
+    @State private var pendingChatPrompt: String?
+    @State private var waitingForNewNote = false
+    @Namespace private var sidebarNS
+
+    private var routeAnimationKey: String {
+        switch route {
+        case .home: "home"
+        case .space(let id): "space-\(id)"
+        case .note(let id): "note-\(id)"
+        case .chat: "chat"
+        case .dictation: "dictation"
+        case .recipes: "recipes"
+        case .settings: "settings"
+        case .trash: "trash"
+        }
+    }
 
     var body: some View {
-        HStack(spacing: 0) {
-            sidebar
-            Rectangle().fill(Ink.hairline).frame(width: 0.8)
-            if page == .meetings {
-                MeetingsPage(openSettings: { select(.settings) }).background(Ink.paper)
-            } else {
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 0) {
-                        switch page {
-                        case .home: HomePage(go: select)
-                        case .meetings: EmptyView()
-                        case .history: HistoryPage()
-                        case .dictionary: DictionaryPage()
-                        case .snippets: SnippetsPage()
-                        case .style: StylePage()
-                        case .settings: SettingsPage()
-                        }
+        ZStack {
+            HStack(spacing: 0) {
+                if sidebarVisible {
+                    sidebar
+                        .transition(.move(edge: .leading).combined(with: .opacity))
+                    Rectangle().fill(Ink.hairline).frame(width: 0.9)
+                }
+                VStack(spacing: 0) {
+                    if !isNoteRoute {
+                        topBar
+                            .transition(.opacity)
                     }
-                    .id(page)
-                    .transition(.asymmetric(insertion: .opacity.combined(with: .offset(y: 10)), removal: .opacity))
-                    .frame(maxWidth: 920, alignment: .leading)
-                    .padding(.horizontal, 32)
-                    .padding(.top, 36)
-                    .padding(.bottom, 40)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                    mainContent
+                        .id(routeAnimationKey)
+                        .transition(
+                            .asymmetric(
+                                insertion: .opacity.combined(with: .offset(y: isNoteRoute ? 8 : 5)),
+                                removal: .opacity
+                            )
+                        )
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
                 .background(Ink.paper)
             }
+            .animation(Motion.gentle, value: sidebarVisible)
+            .animation(Motion.gentle, value: routeAnimationKey)
+
+            // Modales flottantes organiques (⌘K & Nouvel espace)
+            FloatingModalOverlay(isPresented: $showQuickSearch) {
+                QuickSearchSheet(
+                    isPresented: $showQuickSearch,
+                    onOpenNote: { id in openNote(id) },
+                    onOpenDictation: { navigate(.dictation) },
+                    onCreateNote: { title in createAndOpenNote(title: title) }
+                )
+                .environmentObject(core)
+            }
+
+            FloatingModalOverlay(isPresented: $showNewSpace) {
+                newSpaceSheet
+            }
         }
-        .frame(minWidth: page == .meetings ? 1080 : 940, minHeight: 680)
+        .animation(Motion.modal, value: showQuickSearch)
+        .animation(Motion.modal, value: showNewSpace)
+        .frame(minWidth: 1020, minHeight: 700)
         .ignoresSafeArea()
-        .preferredColorScheme(.light)
+        .preferredColorScheme(AppAppearance.colorScheme(for: core.state.prefs.theme))
+        .onAppear {
+            cal.refresh()
+            ai.updateActiveLabel(prefs: core.state.prefs)
+        }
+        .onChange(of: core.state.meetings.selected_id) { _, id in
+            if waitingForNewNote, let id {
+                waitingForNewNote = false
+                navigate(.note(id))
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .diktationOpenSearch)) { _ in
+            withAnimation(Motion.modal) { showQuickSearch = true }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .diktationNewNote)) { _ in
+            createAndOpenNote()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .diktationOpenChat)) { _ in
+            navigate(.chat)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .diktationOpenSettings)) { _ in
+            navigate(.settings)
+        }
     }
 
-    private func select(_ p: Page) {
-        guard p != page else { return }
-        withAnimation(.spring(response: 0.32, dampingFraction: 0.82)) { page = p }
+    private func navigate(_ next: NavRoute) {
+        withAnimation(Motion.snappy) { route = next }
     }
+
+    private var isNoteRoute: Bool {
+        if case .note = route { return true }
+        return false
+    }
+
+    // MARK: - Barre supérieure (titre + bouton + Nouvelle note)
+
+    private var topBar: some View {
+        HStack(spacing: 10) {
+            if !sidebarVisible {
+                HStack(spacing: 6) {
+                    Button { withAnimation(.easeOut(duration: 0.18)) { sidebarVisible = true } } label: {
+                        Image(systemName: "sidebar.left").font(.system(size: 13)).foregroundStyle(Ink.secondary)
+                            .frame(width: 28, height: 28).background(RoundedRectangle(cornerRadius: 7).fill(Ink.hover))
+                    }.buttonStyle(.plain)
+                    Button { showQuickSearch = true } label: {
+                        Image(systemName: "magnifyingglass").font(.system(size: 12.5)).foregroundStyle(Ink.secondary)
+                            .frame(width: 28, height: 28).background(RoundedRectangle(cornerRadius: 7).fill(Ink.hover))
+                    }.buttonStyle(.plain)
+                }
+                .padding(.leading, 74)
+            }
+
+            if let recID = core.state.meetings.recording_id {
+                Button { openNote(recID) } label: {
+                    HStack(spacing: 7) {
+                        Oscillator(period: 1.4, autoreverses: true) { phase in
+                            Circle().fill(Ink.fresh).frame(width: 7, height: 7).opacity(0.4 + 0.6 * phase)
+                        }
+                        Text(tr("Réunion en cours · \(formatShortTime(core.state.meetings.elapsed))",
+                                "Recording · \(formatShortTime(core.state.meetings.elapsed))"))
+                            .body(12, weight: .medium).foregroundStyle(Ink.fresh).monospacedDigit()
+                    }
+                    .padding(.horizontal, 11).padding(.vertical, 5)
+                    .background(Capsule().fill(Ink.fresh.opacity(0.14)))
+                    .overlay(Capsule().stroke(Ink.fresh.opacity(0.3), lineWidth: 0.8))
+                }
+                .buttonStyle(.plain)
+            }
+
+            Spacer()
+
+            Button { createAndOpenNote() } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "plus").font(.system(size: 11.5, weight: .semibold))
+                    Text(tr("Nouvelle note", "New note"))
+                }
+            }
+            .buttonStyle(QuietButtonStyle())
+            .keyboardShortcut("n", modifiers: .command)
+        }
+        .padding(.horizontal, 22)
+        .padding(.top, 12)
+        .padding(.bottom, 8)
+    }
+
+    // MARK: - Barre latérale gauche
 
     private var sidebar: some View {
-        VStack(alignment: .leading, spacing: 2) {
+        let s = core.state
+        return VStack(alignment: .leading, spacing: 0) {
+            // Contrôles de fenêtre + toggle sidebar + recherche ⌘K
             HStack(spacing: 8) {
-                BrandGlyph(size: 32)
-                Text("Diktation").font(BrandFont.text(20, weight: .bold)).tracking(-0.8)
-            }
-            .foregroundStyle(Ink.primary)
-            .padding(.horizontal, 10)
-            .padding(.top, 46)
-            .padding(.bottom, 18)
-
-            Text(tr("VOTRE ESPACE", "YOUR SPACE")).body(9, weight: .bold).tracking(1.2)
-                .foregroundStyle(Ink.muted).padding(.horizontal, 12).padding(.vertical, 12)
-            ForEach([Page.home, .meetings, .history]) { p in
-                SidebarRow(page: p, selected: page == p, namespace: selection) { select(p) }
-            }
-            Text(tr("À VOTRE MAIN", "MAKE IT YOURS")).body(9, weight: .bold).tracking(1.2)
-                .foregroundStyle(Ink.muted).padding(.horizontal, 12).padding(.top, 30).padding(.bottom, 12)
-            ForEach([Page.dictionary, .snippets, .style, .settings]) { p in
-                SidebarRow(page: p, selected: page == p, namespace: selection) { select(p) }
-            }
-            Spacer()
-            VStack(alignment: .leading, spacing: 8) {
-                HStack(spacing: 6) {
-                    StatusDot(ok: core.state.engine.ready && core.state.hotkey_active && core.state.accessibility)
-                    Text(core.state.meetings.recording_id != nil ? tr("Réunion en cours", "Meeting recording") : core.state.meetings.processing_id != nil ? tr("Finalisation…", "Finalizing…") : core.state.engine.ready ? tr("Prêt", "Ready") : tr("Démarrage…", "Starting…")).body(11.5).foregroundStyle(Ink.secondary)
+                Spacer().frame(width: 66)
+                Button { withAnimation(.easeOut(duration: 0.18)) { sidebarVisible = false } } label: {
+                    Image(systemName: "sidebar.left")
+                        .font(.system(size: 13))
+                        .foregroundStyle(Ink.secondary)
+                        .frame(width: 26, height: 26)
+                        .contentShape(Rectangle())
                 }
-                Text(tr("Vos mots restent sur ce Mac.", "Your words stay on this Mac.")).body(11).foregroundStyle(Ink.muted)
+                .buttonStyle(.plain)
+                .help(tr("Masquer la barre latérale", "Hide sidebar"))
+
+                Button { showQuickSearch = true } label: {
+                    Image(systemName: "magnifyingglass")
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(Ink.secondary)
+                        .frame(width: 26, height: 26)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help(tr("Rechercher (⌘K)", "Search (⌘K)"))
+
+                Spacer()
+            }
+            .padding(.top, 10)
+            .padding(.bottom, 16)
+            .padding(.horizontal, 10)
+
+            // Navigation principale
+            VStack(alignment: .leading, spacing: 2) {
+                SidebarNavButton(icon: "house", title: tr("Accueil", "Home"), active: route == .home, ns: sidebarNS) {
+                    navigate(.home)
+                }
+                SidebarNavButton(icon: "bubble.left", title: tr("Chat", "Chat"), active: route == .chat, ns: sidebarNS) {
+                    navigate(.chat)
+                }
+                SidebarNavButton(icon: "waveform", title: tr("Dictée", "Dictation"), active: route == .dictation, ns: sidebarNS) {
+                    navigate(.dictation)
+                }
             }
             .padding(.horizontal, 10)
-            .padding(.bottom, 16)
+
+            // Section Espaces
+            HStack {
+                Text(tr("Espaces", "Spaces"))
+                    .body(11.5, weight: .medium)
+                    .foregroundStyle(Ink.muted)
+                Spacer()
+                Button { showNewSpace = true } label: {
+                    Image(systemName: "plus")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(Ink.muted)
+                        .frame(width: 20, height: 20)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help(tr("Créer un espace", "New space"))
+            }
+            .padding(.horizontal, 18)
+            .padding(.top, 24)
+            .padding(.bottom, 6)
+
+            ScrollView(showsIndicators: false) {
+                VStack(alignment: .leading, spacing: 2) {
+                    ForEach(s.meetings.spaces) { sp in
+                        let isActive = route == .space(sp.id)
+                        SidebarSpaceButton(space: sp, active: isActive, ns: sidebarNS) {
+                            navigate(.space(sp.id))
+                        }
+                        .contextMenu {
+                            if sp.id != "my-notes" {
+                                Button(tr("Supprimer l'espace", "Delete space"), role: .destructive) {
+                                    core.send("meeting_space_delete", ["space_id": sp.id])
+                                    if route == .space(sp.id) { navigate(.home) }
+                                }
+                            }
+                        }
+                    }
+                }
+                .padding(.horizontal, 10)
+            }
+
+            Spacer()
+
+            // Barre d'icônes utilitaires en bas (Recettes, Réglages, Corbeille)
+            HStack(spacing: 12) {
+                utilityIcon("doc.plaintext", active: route == .recipes, help: tr("Recettes & Modèles", "Recipes & Templates")) {
+                    navigate(.recipes)
+                }
+                utilityIcon("gearshape", active: route == .settings, help: tr("Réglages (⌘,)", "Settings (⌘,)")) {
+                    navigate(.settings)
+                }
+                utilityIcon("trash", active: route == .trash, badge: s.meetings.trashed.count, help: tr("Corbeille", "Trash")) {
+                    navigate(.trash)
+                }
+                Spacer()
+            }
+            .padding(.horizontal, 14)
+            .padding(.bottom, 10)
+
+            // Pied discret : statut moteur local sans boîte lourde
+            HStack(spacing: 7) {
+                StatusDot(ok: s.engine.ready && s.accessibility)
+                Text(s.engine.ready ? activeModelShortName(s) : tr("Chargement…", "Loading…"))
+                    .body(11.5).foregroundStyle(Ink.secondary).lineLimit(1)
+                Spacer()
+                Text(ai.activeProviderLabel)
+                    .body(11).foregroundStyle(Ink.muted).lineLimit(1)
+            }
+            .padding(.horizontal, 16)
+            .padding(.bottom, 14)
         }
-        .padding(.horizontal, 10)
-        .frame(width: 208)
-        .background(Ink.canvas.opacity(0.65))
+        .frame(width: 200)
+        .background(Ink.sidebar)
+    }
+
+    private func utilityIcon(_ symbol: String, active: Bool, badge: Int = 0, help: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            ZStack(alignment: .topTrailing) {
+                Image(systemName: symbol)
+                    .font(.system(size: 13.5))
+                    .foregroundStyle(active ? Ink.primary : Ink.secondary)
+                    .frame(width: 26, height: 26)
+                    .background(RoundedRectangle(cornerRadius: 6).fill(active ? Ink.selection : .clear))
+                if badge > 0 {
+                    Circle().fill(Ink.coral).frame(width: 6, height: 6).offset(x: 1, y: -1)
+                }
+            }
+        }
+        .buttonStyle(.plain)
+        .help(help)
+    }
+
+    // MARK: - Contenu central selon la route
+
+    @ViewBuilder
+    private var mainContent: some View {
+        switch route {
+        case .home:
+            WorkspaceHomeView(
+                spaceFilter: nil,
+                onOpenNote: { openNote($0) },
+                onStartCalendarEvent: { startFromCalendar($0) },
+                onAskAnything: { prompt in
+                    pendingChatPrompt = prompt
+                    route = .chat
+                },
+                onOpenSettings: { route = .settings }
+            )
+        case .space(let sid):
+            WorkspaceHomeView(
+                spaceFilter: sid,
+                onOpenNote: { openNote($0) },
+                onStartCalendarEvent: { startFromCalendar($0) },
+                onAskAnything: { prompt in
+                    pendingChatPrompt = prompt
+                    route = .chat
+                },
+                onOpenSettings: { route = .settings }
+            )
+        case .note(let id):
+            if let meeting = core.state.meetings.items.first(where: { $0.id == id }) {
+                if meeting.detail_loaded {
+                    NoteWorkspaceView(
+                        meeting: meeting,
+                        onBack: { route = .home },
+                        onOpenSettings: { route = .settings }
+                    )
+                    .id(meeting.id)
+                } else {
+                    ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .onAppear { core.send("meeting_select", ["id": id]) }
+                }
+            } else {
+                VStack(spacing: 12) {
+                    Text(tr("Note introuvable", "Note not found")).display(22)
+                    Button(tr("Retour à l'accueil", "Back to Home")) { route = .home }.buttonStyle(QuietButtonStyle())
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+        case .chat:
+            ChatView(pendingPrompt: $pendingChatPrompt)
+        case .dictation:
+            DictationHubView()
+        case .recipes:
+            RecipesView()
+        case .settings:
+            SettingsView()
+        case .trash:
+            TrashView(onOpenNote: { openNote($0) })
+        }
+    }
+
+    // MARK: - Actions de navigation
+
+    private func openNote(_ id: Int64) {
+        core.send("meeting_select", ["id": id])
+        navigate(.note(id))
+    }
+
+    private func createAndOpenNote(title: String? = nil) {
+        var args: [String: Any] = ["source": "microphone_system"]
+        if let title, !title.isEmpty { args["title"] = title }
+        if case .space(let sid) = route { args["space_id"] = sid }
+        waitingForNewNote = true
+        core.send("meeting_create", args)
+    }
+
+    private func startFromCalendar(_ event: CalendarEventItem) {
+        var args: [String: Any] = [
+            "title": event.title,
+            "calendar_uid": event.id,
+            "participants": event.attendees,
+            "source": "microphone_system",
+        ]
+        if case .space(let sid) = route { args["space_id"] = sid }
+        waitingForNewNote = true
+        core.send("meeting_create", args)
+    }
+
+    private func activeModelShortName(_ s: AppState) -> String {
+        if let loaded = s.models.first(where: \.loaded) {
+            return loaded.file.contains("nano") ? "Cohere 2 Nano" : "Cohere 2"
+        }
+        return "Cohere 2"
+    }
+
+    private func formatShortTime(_ secs: Int) -> String {
+        String(format: "%02d:%02d", secs / 60, secs % 60)
+    }
+
+    // MARK: - Feuille création d'espace
+
+    private var newSpaceSheet: some View {
+        let icons = ["folder", "briefcase", "person.2", "sparkles", "building.2", "hammer", "book", "star"]
+        let colors = ["#7BA4FF", "#3FD487", "#F5B942", "#C084FC", "#FF6B6B", "#38BDF8"]
+        return VStack(alignment: .leading, spacing: 16) {
+            Text(tr("Nouvel espace", "New space")).display(22)
+            Field(placeholder: tr("Ex. Clients, Produit, Équipe…", "e.g. Clients, Product, Team…"), text: $newSpaceName)
+            HStack(spacing: 8) {
+                ForEach(icons, id: \.self) { sym in
+                    Button { newSpaceIcon = sym } label: {
+                        Image(systemName: sym)
+                            .foregroundStyle(newSpaceIcon == sym ? Ink.buttonInk : Ink.secondary)
+                            .frame(width: 30, height: 30)
+                            .background(RoundedRectangle(cornerRadius: 8).fill(newSpaceIcon == sym ? Ink.buttonFill : Ink.elevated))
+                    }.buttonStyle(.plain)
+                }
+            }
+            HStack(spacing: 10) {
+                ForEach(colors, id: \.self) { hex in
+                    Button { newSpaceColor = hex } label: {
+                        Circle()
+                            .fill(Color(hexString: hex))
+                            .frame(width: 22, height: 22)
+                            .overlay(Circle().stroke(Color.white, lineWidth: newSpaceColor == hex ? 2 : 0))
+                    }.buttonStyle(.plain)
+                }
+            }
+            HStack {
+                Spacer()
+                Button(tr("Annuler", "Cancel")) { showNewSpace = false }.buttonStyle(QuietButtonStyle())
+                Button(tr("Créer", "Create")) {
+                    core.send("meeting_space_create", ["name": newSpaceName, "icon": newSpaceIcon, "color": newSpaceColor])
+                    newSpaceName = ""
+                    showNewSpace = false
+                }
+                .buttonStyle(BlackButtonStyle())
+                .disabled(newSpaceName.trimmingCharacters(in: .whitespaces).isEmpty)
+            }
+        }
+        .padding(24)
+        .frame(width: 380)
+        .background(Ink.canvas)
     }
 }
 
-struct SidebarRow: View {
-    let page: Page
-    let selected: Bool
-    let namespace: Namespace.ID
+// MARK: - Accueil & Vue Espace
+
+private struct WorkspaceHomeView: View {
+    @EnvironmentObject var core: CoreModel
+    @ObservedObject private var cal = CalendarService.shared
+
+    let spaceFilter: String?
+    let onOpenNote: (Int64) -> Void
+    let onStartCalendarEvent: (CalendarEventItem) -> Void
+    let onAskAnything: (String) -> Void
+    let onOpenSettings: () -> Void
+
+    @State private var eventPage = 0
+    @State private var askInput = ""
+    @FocusState private var askFocused: Bool
+
+    private var filteredNotes: [MeetingEntry] {
+        let items = core.state.meetings.items
+        guard let spaceFilter else { return items }
+        return items.filter { $0.space_id == spaceFilter }
+    }
+
+    private var activeSpace: SpaceEntry? {
+        guard let spaceFilter else { return nil }
+        return core.state.meetings.spaces.first(where: { $0.id == spaceFilter })
+    }
+
+    private var pagedEvents: [CalendarEventItem] {
+        let pageSize = 3
+        let start = eventPage * pageSize
+        guard start < cal.events.count else { return Array(cal.events.prefix(pageSize)) }
+        return Array(cal.events[start..<min(cal.events.count, start + pageSize)])
+    }
+
+    var body: some View {
+        let s = core.state
+        ZStack(alignment: .bottom) {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 26) {
+                    // Alertes système uniquement si nécessaire
+                    if !s.accessibility || s.engine.failed || s.last_error != nil {
+                        VStack(spacing: 8) {
+                            if !s.accessibility {
+                                NoticeBox(text: tr("Autorisez l'Accessibilité pour le raccourci global de dictée (\(s.chord_label)) et le collage.",
+                                                   "Allow Accessibility for global dictation (\(s.chord_label)) and pasting."),
+                                          action: tr("Autoriser", "Allow")) { core.send("prompt_accessibility") }
+                            }
+                            if s.engine.failed {
+                                NoticeBox(text: s.engine.status, action: tr("Réglages", "Settings"), run: onOpenSettings)
+                            }
+                            if let err = s.last_error {
+                                NoticeBox(text: err, action: "OK") { core.send("dismiss_error") }
+                            }
+                        }
+                    }
+
+                    // Carte « À venir » (Coming up) sur l'accueil
+                    if spaceFilter == nil {
+                        comingUpSection
+                    } else if let sp = activeSpace {
+                        HStack(spacing: 12) {
+                            Image(systemName: sp.icon)
+                                .font(.system(size: 18))
+                                .foregroundStyle(Color(hexString: sp.color))
+                                .frame(width: 38, height: 38)
+                                .background(RoundedRectangle(cornerRadius: 10).fill(Ink.canvas))
+                                .overlay(RoundedRectangle(cornerRadius: 10).stroke(Ink.hairline, lineWidth: 0.8))
+                            Text(sp.name).display(30)
+                        }
+                    }
+
+                    // Fil chronologique des notes groupées par jour
+                    notesFeedSection
+                }
+                .frame(maxWidth: 680, alignment: .leading)
+                .padding(.horizontal, 36)
+                .padding(.top, 10)
+                .padding(.bottom, 110)
+                .frame(maxWidth: .infinity, alignment: .center)
+            }
+
+            // Fondu doux sous la barre flottante « Poser une question »
+            VStack(spacing: 0) {
+                LinearGradient(
+                    colors: [Ink.paper.opacity(0), Ink.paper.opacity(0.88), Ink.paper],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+                .frame(height: 36)
+                .allowsHitTesting(false)
+
+                HStack(spacing: 10) {
+                    TextField(tr("Poser une question…", "Ask anything"), text: $askInput)
+                        .textFieldStyle(.plain)
+                        .body(14)
+                        .foregroundStyle(Ink.primary)
+                        .focused($askFocused)
+                        .onSubmit {
+                            let q = askInput.trimmingCharacters(in: .whitespacesAndNewlines)
+                            guard !q.isEmpty else { return }
+                            askInput = ""
+                            onAskAnything(q)
+                        }
+
+                    if askInput.trimmingCharacters(in: .whitespaces).isEmpty {
+                        Button {
+                            onAskAnything(tr("Liste toutes mes tâches et actions récentes issues de mes notes.", "List all recent todos and action items from my notes."))
+                        } label: {
+                            HStack(spacing: 6) {
+                                Image(systemName: "checklist").font(.system(size: 11)).foregroundStyle(Ink.secondary)
+                                Text(tr("Tâches récentes", "List recent todos")).body(12.5).foregroundStyle(Ink.primary)
+                            }
+                            .padding(.horizontal, 12).frame(height: 32)
+                            .background(Capsule().fill(Ink.canvas))
+                            .overlay(Capsule().stroke(Ink.hairline, lineWidth: 0.85))
+                        }
+                        .buttonStyle(.plain)
+                    } else {
+                        Button {
+                            let q = askInput.trimmingCharacters(in: .whitespacesAndNewlines)
+                            askInput = ""
+                            onAskAnything(q)
+                        } label: {
+                            Image(systemName: "arrow.up")
+                                .font(.system(size: 11.5, weight: .semibold))
+                                .foregroundStyle(Ink.buttonInk)
+                                .frame(width: 30, height: 30)
+                                .background(Circle().fill(Ink.buttonFill))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.leading, 20)
+                .padding(.trailing, 9)
+                .frame(height: 50)
+                .background(Capsule().fill(Ink.elevated.opacity(0.95)).shadow(color: .black.opacity(askFocused ? 0.36 : 0.26), radius: askFocused ? 24 : 20, y: askFocused ? 9 : 7))
+                .overlay(Capsule().stroke(askFocused ? Ink.secondary.opacity(0.35) : Ink.hairline, lineWidth: askFocused ? 1.05 : 0.9))
+                .animation(Motion.snappy, value: askFocused)
+                .animation(Motion.snappy, value: askInput.isEmpty)
+                .frame(maxWidth: 660)
+                .padding(.horizontal, 36)
+                .padding(.bottom, 22)
+                .background(Ink.paper)
+            }
+        }
+    }
+
+    // MARK: - Section « Coming up / À venir »
+
+    private var comingUpSection: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .firstTextBaseline) {
+                Text(tr("À venir", "Coming up")).display(30)
+                Spacer()
+                if cal.events.count > 3 {
+                    HStack(spacing: 12) {
+                        Button { eventPage = max(0, eventPage - 1) } label: {
+                            Image(systemName: "chevron.left").font(.system(size: 12, weight: .medium))
+                                .foregroundStyle(eventPage > 0 ? Ink.primary : Ink.muted.opacity(0.4))
+                        }.buttonStyle(.plain).disabled(eventPage == 0)
+
+                        Button {
+                            let maxPage = max(0, (cal.events.count - 1) / 3)
+                            eventPage = min(maxPage, eventPage + 1)
+                        } label: {
+                            Image(systemName: "chevron.right").font(.system(size: 12, weight: .medium))
+                                .foregroundStyle((eventPage + 1) * 3 < cal.events.count ? Ink.primary : Ink.muted.opacity(0.4))
+                        }.buttonStyle(.plain).disabled((eventPage + 1) * 3 >= cal.events.count)
+                    }
+                } else {
+                    Button { cal.refresh() } label: {
+                        Image(systemName: "arrow.clockwise").font(.system(size: 11.5)).foregroundStyle(Ink.muted)
+                    }.buttonStyle(.plain).help(tr("Actualiser les agendas", "Refresh calendars"))
+                }
+            }
+
+            if !pagedEvents.isEmpty {
+                Card(padding: 6, radius: 14) {
+                    ForEach(Array(pagedEvents.enumerated()), id: \.element.id) { idx, ev in
+                        if idx > 0 { Divider().overlay(Ink.hairline).padding(.horizontal, 12) }
+                        ComingUpRow(event: ev) {
+                            onStartCalendarEvent(ev)
+                        }
+                    }
+                }
+            } else {
+                Card(padding: 16, radius: 14) {
+                    HStack(spacing: 14) {
+                        Image(systemName: "calendar")
+                            .font(.system(size: 18))
+                            .foregroundStyle(Ink.indigo)
+                            .frame(width: 36, height: 36)
+                            .background(RoundedRectangle(cornerRadius: 9).fill(Ink.lavender))
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(cal.appleAuthorized || !core.state.prefs.google_calendar_ics.isEmpty
+                                 ? tr("Aucune réunion prévue dans les prochains jours", "No upcoming meetings in the next few days")
+                                 : tr("Connectez Apple Calendar ou Google Agenda", "Connect Apple Calendar or Google Calendar"))
+                                .body(13, weight: .medium).foregroundStyle(Ink.primary)
+                            Text(tr("Vos réunions apparaîtront ici pour ouvrir une note en un clic.",
+                                    "Your meetings will appear here to start a note in one click."))
+                                .body(12).foregroundStyle(Ink.secondary)
+                        }
+                        Spacer()
+                        if !cal.appleAuthorized && core.state.prefs.apple_calendar_enabled {
+                            Button(tr("Autoriser", "Connect")) { cal.requestAppleAccess() }.buttonStyle(QuietButtonStyle())
+                        } else {
+                            Button(tr("Configurer", "Configure"), action: onOpenSettings).buttonStyle(QuietButtonStyle())
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // MARK: - Fil des notes chronologique
+
+    private var notesFeedSection: some View {
+        VStack(alignment: .leading, spacing: 20) {
+            if filteredNotes.isEmpty {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text(tr("Aucune note pour le moment", "No notes yet"))
+                        .body(14, weight: .medium).foregroundStyle(Ink.secondary)
+                    Text(tr("Cliquez sur « + Nouvelle note » en haut à droite ou appuyez sur ⌘N pour démarrer une note ou une réunion.",
+                            "Click “+ New note” in the top right or press ⌘N to start a note or meeting."))
+                        .body(12.5).foregroundStyle(Ink.muted)
+                }
+                .padding(.top, 12)
+            } else {
+                ForEach(groupedNotes(filteredNotes), id: \.0) { label, notes in
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(label)
+                            .body(12, weight: .medium)
+                            .foregroundStyle(Ink.muted)
+                            .padding(.horizontal, 6)
+
+                        VStack(spacing: 2) {
+                            ForEach(notes) { note in
+                                NoteFeedRow(
+                                    note: note,
+                                    isRecording: core.state.meetings.recording_id == note.id,
+                                    spaces: core.state.meetings.spaces,
+                                    onOpen: { onOpenNote(note.id) },
+                                    onMove: { sid in core.send("meeting_edit", ["id": note.id, "space_id": sid]) },
+                                    onTrash: { core.send("meeting_trash", ["id": note.id]) }
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func groupedNotes(_ notes: [MeetingEntry]) -> [(String, [MeetingEntry])] {
+        let cal = Calendar.current
+        var out: [(String, [MeetingEntry])] = []
+        for n in notes {
+            let label: String
+            if cal.isDateInToday(n.date) { label = tr("Aujourd'hui", "Today") }
+            else if cal.isDateInYesterday(n.date) { label = tr("Hier", "Yesterday") }
+            else { label = n.date.formatted(.dateTime.weekday(.abbreviated).day().month(.abbreviated).locale(L10n.locale)) }
+            if out.last?.0 == label { out[out.count - 1].1.append(n) } else { out.append((label, [n])) }
+        }
+        return out
+    }
+}
+
+private struct ComingUpRow: View {
+    let event: CalendarEventItem
+    let onTap: () -> Void
+    @State private var hovered = false
+
+    var body: some View {
+        Button(action: onTap) {
+            HStack(spacing: 14) {
+                // Date en grand serif
+                HStack(alignment: .center, spacing: 8) {
+                    Text(event.dayNumber)
+                        .font(BrandFont.serif(28, weight: .regular))
+                        .foregroundStyle(Ink.primary)
+                        .monospacedDigit()
+                        .frame(width: 34, alignment: .trailing)
+
+                    VStack(alignment: .leading, spacing: 1) {
+                        HStack(spacing: 4) {
+                            Text(event.monthName).body(11.5, weight: .medium).foregroundStyle(Ink.primary)
+                            if event.isHappeningNow {
+                                Circle().fill(Ink.coral).frame(width: 5, height: 5)
+                            }
+                        }
+                        Text(event.weekdayShort).body(11).foregroundStyle(Ink.muted)
+                    }
+                    .frame(width: 78, alignment: .leading)
+                }
+
+                // Barre verticale colorée du calendrier
+                RoundedRectangle(cornerRadius: 2)
+                    .fill(Color(hexString: event.colorHex, fallback: Ink.indigo))
+                    .frame(width: 3, height: 30)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(event.title).body(13.5, weight: .medium).foregroundStyle(Ink.primary).lineLimit(1)
+                    Text(event.timeRange).body(11.5).foregroundStyle(Ink.muted).monospacedDigit()
+                }
+
+                Spacer()
+
+                if hovered {
+                    HStack(spacing: 5) {
+                        Image(systemName: "plus").font(.system(size: 10, weight: .bold))
+                        Text(tr("Prendre des notes", "Take notes")).body(11.5, weight: .medium)
+                    }
+                    .foregroundStyle(Ink.buttonInk)
+                    .padding(.horizontal, 10).padding(.vertical, 5)
+                    .background(Capsule().fill(Ink.buttonFill))
+                    .transition(.opacity.combined(with: .offset(x: 6)))
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+            .background(RoundedRectangle(cornerRadius: 10).fill(hovered ? Ink.hover : .clear))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(PressStyle())
+        .onHover { h in withAnimation(Motion.snappy) { hovered = h } }
+    }
+}
+
+private struct NoteFeedRow: View {
+    let note: MeetingEntry
+    let isRecording: Bool
+    let spaces: [SpaceEntry]
+    let onOpen: () -> Void
+    let onMove: (String) -> Void
+    let onTrash: () -> Void
+    @State private var hovered = false
+
+    private var subtitle: String {
+        if !note.participants.isEmpty { return note.participants.prefix(2).joined(separator: ", ") }
+        return tr("Moi", "Me")
+    }
+
+    var body: some View {
+        Button(action: onOpen) {
+            HStack(spacing: 12) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 7)
+                        .fill(isRecording ? Ink.fresh.opacity(0.16) : Ink.elevated)
+                        .frame(width: 28, height: 28)
+                    Image(systemName: isRecording ? "waveform" : "doc.text")
+                        .font(.system(size: 12.5, weight: .light))
+                        .foregroundStyle(isRecording ? Ink.fresh : Ink.secondary)
+                }
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(note.title.isEmpty ? tr("Sans titre", "Untitled") : note.title)
+                        .body(13.5, weight: .regular)
+                        .foregroundStyle(Ink.primary)
+                        .lineLimit(1)
+                    Text(subtitle)
+                        .body(12)
+                        .foregroundStyle(Ink.muted)
+                        .lineLimit(1)
+                }
+
+                Spacer()
+
+                Text(note.date.formatted(date: .omitted, time: .shortened))
+                    .body(12)
+                    .foregroundStyle(Ink.muted)
+                    .monospacedDigit()
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 9)
+            .background(RoundedRectangle(cornerRadius: 10).fill(hovered ? Ink.hover : .clear))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(PressStyle())
+        .onHover { h in withAnimation(Motion.hover) { hovered = h } }
+        .contextMenu {
+            Menu(tr("Déplacer vers l'espace", "Move to space")) {
+                ForEach(spaces) { sp in
+                    Button(sp.name) { onMove(sp.id) }
+                }
+            }
+            Divider()
+            Button(tr("Mettre à la corbeille", "Move to Trash"), role: .destructive, action: onTrash)
+        }
+    }
+}
+
+// MARK: - Boutons de barre latérale avec glissement organique (matchedGeometryEffect)
+
+private struct SidebarNavButton: View {
+    let icon: String
+    let title: String
+    let active: Bool
+    let ns: Namespace.ID
     let action: () -> Void
     @State private var hovered = false
 
     var body: some View {
         Button(action: action) {
             HStack(spacing: 10) {
-                Image(systemName: page.symbol)
-                    .font(.system(size: 13))
+                Image(systemName: icon)
+                    .font(.system(size: 13.5, weight: .light))
                     .frame(width: 18)
-                    .symbolEffect(.bounce, value: selected)
-                Text(page.label).body(13, weight: selected ? .medium : .regular)
+                Text(title).body(13.5, weight: .regular)
                 Spacer()
             }
-            .foregroundStyle(selected ? Ink.primary : (hovered ? Ink.primary.opacity(0.8) : Ink.secondary))
+            .foregroundStyle(active ? Ink.primary : (hovered ? Ink.primary.opacity(0.88) : Ink.secondary))
             .padding(.horizontal, 10)
-            .frame(height: 42)
+            .frame(height: 33)
             .background {
-                if selected {
-                    RoundedRectangle(cornerRadius: 13)
-                        .fill(Ink.lavender.opacity(0.8))
-                        .overlay(RoundedRectangle(cornerRadius: 13).stroke(Ink.hairline, lineWidth: 0.8))
-                        .shadow(color: .black.opacity(0.04), radius: 2, y: 1)
-                        .matchedGeometryEffect(id: "selection", in: namespace)
+                if active {
+                    RoundedRectangle(cornerRadius: 8)
+                        .fill(Ink.selection)
+                        .matchedGeometryEffect(id: "sidebarSelection", in: ns)
                 } else if hovered {
-                    RoundedRectangle(cornerRadius: 13).fill(Ink.hairline.opacity(0.5))
+                    RoundedRectangle(cornerRadius: 8).fill(Ink.hover)
                 }
             }
             .contentShape(Rectangle())
         }
         .buttonStyle(PressStyle())
-        .onHover { h in withAnimation(.easeOut(duration: 0.12)) { hovered = h } }
+        .onHover { h in withAnimation(Motion.hover) { hovered = h } }
     }
 }
 
-/// Bouton sans décor qui s'enfonce légèrement.
-struct PressStyle: ButtonStyle {
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label.pressable(configuration.isPressed)
-    }
-}
-
-// MARK: - Accueil
-
-struct HomePage: View {
-    @EnvironmentObject var core: CoreModel
-    let go: (Page) -> Void
-    @State private var showPractice = false
+private struct SidebarSpaceButton: View {
+    let space: SpaceEntry
+    let active: Bool
+    let ns: Namespace.ID
+    let action: () -> Void
+    @State private var hovered = false
 
     var body: some View {
-        let s = core.state
-        VStack(alignment: .leading, spacing: 24) {
-            HStack {
-                Text(tr("Un peu de voix. Beaucoup de possibilités.", "A little voice. A lot of possibility.")).body(12).foregroundStyle(Ink.secondary)
+        Button(action: action) {
+            HStack(spacing: 9) {
+                Image(systemName: space.icon)
+                    .font(.system(size: 11.5, weight: .light))
+                    .foregroundStyle(Color(hexString: space.color, fallback: Ink.secondary))
+                    .frame(width: 22, height: 22)
+                    .background(RoundedRectangle(cornerRadius: 6).fill(Ink.elevated))
+                Text(space.name).body(13, weight: .regular)
+                    .foregroundStyle(active ? Ink.primary : (hovered ? Ink.primary.opacity(0.88) : Ink.secondary))
+                    .lineLimit(1)
                 Spacer()
-                HStack(spacing: 6) {
-                    StatusDot(ok: s.engine.ready && s.accessibility && s.hotkey_active)
-                    Text(s.engine.ready && s.accessibility && s.hotkey_active ? tr("Tout est prêt", "Ready when you are") : tr("Configuration en cours", "Getting ready")).body(11)
-                }.foregroundStyle(Ink.secondary)
             }
-            hero(s)
-            if !s.accessibility || s.fn_conflict || s.last_error != nil || s.engine.failed {
-                warnings(s)
-            }
-            HStack(alignment: .top, spacing: 16) {
-                actionCard(symbol: "waveform", title: tr("Dicter un texte", "Dictate a thought"),
-                           detail: tr("Un message, un mail, une idée.\nParlez, les mots suivent.", "A message, an email, an idea.\nSpeak and the words follow."),
-                           action: tr("Essayer la dictée", "Try dictation"), tint: Ink.lavender) { showPractice = true }
-                actionCard(symbol: "person.2", title: tr("Garder une réunion", "Capture a meeting"),
-                           detail: tr("Les échanges transcrits.\nVos notes juste à côté.", "The conversation, transcribed.\nYour notes right alongside."),
-                           action: s.meetings.recording_id != nil || s.meetings.processing_id != nil ? tr("Revenir à la réunion", "Return to meeting") : tr("Préparer une réunion", "Prepare a meeting"), tint: Color(hex: 0xF3E3E9)) {
-                    if s.meetings.recording_id == nil && s.meetings.processing_id == nil { core.send("meeting_create") }
-                    go(.meetings)
+            .padding(.horizontal, 8)
+            .frame(height: 32)
+            .background {
+                if active {
+                    RoundedRectangle(cornerRadius: 8)
+                        .fill(Ink.selection)
+                        .matchedGeometryEffect(id: "sidebarSelection", in: ns)
+                } else if hovered {
+                    RoundedRectangle(cornerRadius: 8).fill(Ink.hover)
                 }
             }
-            if let last = s.history.first, !last.text.isEmpty {
-                VStack(alignment: .leading, spacing: 10) {
-                    HStack {
-                        SectionHeader(title: tr("Vos derniers mots", "Your latest words"))
-                        Spacer()
-                        Button(tr("Tout retrouver", "See everything")) { go(.history) }.buttonStyle(QuietButtonStyle())
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(PressStyle())
+        .onHover { h in withAnimation(Motion.hover) { hovered = h } }
+    }
+}
+
+// MARK: - Corbeille
+
+private struct TrashView: View {
+    @EnvironmentObject var core: CoreModel
+    let onOpenNote: (Int64) -> Void
+    @State private var confirmEmpty = false
+
+    var body: some View {
+        let trashed = core.state.meetings.trashed
+        ScrollView {
+            VStack(alignment: .leading, spacing: 22) {
+                HStack(alignment: .firstTextBaseline) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(tr("Corbeille", "Trash")).display(32)
+                        Text(tr("Restaurez une note supprimée ou videz la corbeille définitivement.",
+                                "Restore deleted notes or permanently empty the trash."))
+                            .body(13).foregroundStyle(Ink.secondary)
                     }
+                    Spacer()
+                    if !trashed.isEmpty {
+                        Button(tr("Vider la corbeille", "Empty trash")) { confirmEmpty = true }
+                            .buttonStyle(QuietButtonStyle(destructive: true))
+                    }
+                }
+
+                if trashed.isEmpty {
                     Card {
-                        Text(last.text).body(13).foregroundStyle(Ink.primary).lineLimit(3).textSelection(.enabled)
-                        Text(last.date.formatted(date: .abbreviated, time: .shortened))
-                            .body(11).foregroundStyle(Ink.secondary).padding(.top, 8)
+                        Text(tr("La corbeille est vide.", "Trash is empty.")).body(13).foregroundStyle(Ink.secondary)
                     }
-                }
-            }
-            HStack(spacing: 8) {
-                Image(systemName: "lock.shield")
-                Text(tr("Sur votre Mac. Sans compte. À votre rythme.", "On your Mac. No account. At your own pace."))
-                Spacer()
-                if s.stats.count > 0 { Text(tr("\(s.stats.count) dictées · \(s.stats.words) mots", "\(s.stats.count) dictations · \(s.stats.words) words")) }
-            }.body(10.5).foregroundStyle(Ink.secondary)
-        }
-        .sheet(isPresented: $showPractice) { DictationPractice().environmentObject(core) }
-    }
-
-    private func hero(_ s: AppState) -> some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Tag(text: tr("La voix, tout simplement", "Simply your voice"))
-            VStack(alignment: .leading, spacing: -2) {
-                Text(tr("Moins de clavier.", "Less typing.")).display(43)
-                Text(tr("Plus de liberté.", "More freedom.")).font(BrandFont.text(43, weight: .bold)).tracking(-1.7).foregroundStyle(Ink.indigo)
-            }
-            Text(tr("Dictez vos idées. Gardez le fil de vos réunions.\nDiktation s’occupe des mots, vous du reste.", "Dictate your ideas. Keep track of your meetings.\nDiktation takes care of the words. You do the rest."))
-                .body(14).foregroundStyle(Ink.primary.opacity(0.8)).lineSpacing(3)
-            HStack(spacing: 10) {
-                ChordView(label: s.chord_label)
-                Text(tr("Maintenez, parlez, relâchez. C’est écrit.", "Hold, speak, release. It’s written.")).body(12, weight: .medium)
-            }.padding(.top, 8)
-        }
-        .padding(28).frame(maxWidth: .infinity, alignment: .leading)
-        .background(AuroraBackdrop())
-        .clipShape(RoundedRectangle(cornerRadius: 26))
-    }
-
-    private func actionCard(symbol: String, title: String, detail: String, action: String, tint: Color, run: @escaping () -> Void) -> some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Image(systemName: symbol).font(.system(size: 22, weight: .medium)).foregroundStyle(Ink.primary)
-                .frame(width: 48, height: 48).background(tint, in: RoundedRectangle(cornerRadius: 16))
-            Text(title).display(23)
-            Text(detail).body(12.5).foregroundStyle(Ink.secondary).lineSpacing(3).fixedSize(horizontal: false, vertical: true)
-            Button(action: run) {
-                HStack { Text(action); Spacer(minLength: 4); Image(systemName: "arrow.right") }
-            }.buttonStyle(BlackButtonStyle()).padding(.top, 5)
-        }.padding(22).frame(maxWidth: .infinity, alignment: .leading)
-            .background(.white.opacity(0.8), in: RoundedRectangle(cornerRadius: 22))
-            .overlay(RoundedRectangle(cornerRadius: 22).stroke(Ink.hairline, lineWidth: 0.7))
-    }
-
-    @ViewBuilder
-    private func warnings(_ s: AppState) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            if !s.accessibility {
-                notice(tr("Diktation a besoin de l'Accessibilité pour le raccourci global et le collage.", "Diktation needs Accessibility access for the global shortcut and pasting."),
-                       action: tr("Autoriser", "Allow")) { core.send("prompt_accessibility") }
-            }
-            if s.engine.failed {
-                notice(s.engine.status, action: tr("Réglages", "Settings")) { go(.settings) }
-            }
-            if s.fn_conflict && s.chord_label.contains("fn") {
-                notice(tr("La touche fn ouvre aussi un outil macOS. Réglages Système → Clavier → « Touche 🌐 » : choisir « Ne rien faire ».", "The fn key also opens a macOS tool. System Settings → Keyboard → “Press 🌐 key to”: choose “Do Nothing”."),
-                       action: nil, run: {})
-            }
-            if let err = s.last_error {
-                notice(err, action: "OK") { core.send("dismiss_error") }
-            }
-        }
-    }
-
-    private func notice(_ text: String, action: String?, run: @escaping () -> Void) -> some View {
-        HStack(alignment: .center, spacing: 12) {
-            Image(systemName: "exclamationmark.circle").foregroundStyle(Ink.coral)
-            Text(text).body(12.5).foregroundStyle(Ink.primary).fixedSize(horizontal: false, vertical: true)
-            Spacer()
-            if let action { Button(action, action: run).buttonStyle(BlackButtonStyle()) }
-        }
-        .padding(14)
-        .background(RoundedRectangle(cornerRadius: 10).fill(Ink.coral.opacity(0.06)))
-        .overlay(RoundedRectangle(cornerRadius: 10).stroke(Ink.coral.opacity(0.25), lineWidth: 0.8))
-    }
-
-}
-
-// MARK: - Historique
-
-struct HistoryPage: View {
-    @EnvironmentObject var core: CoreModel
-    @State private var query = ""
-    @State private var copied: Int64?
-    @State private var confirmClear = false
-
-    var body: some View {
-        let entries = core.state.history.filter { query.isEmpty || $0.text.localizedCaseInsensitiveContains(query) }
-        VStack(alignment: .leading, spacing: 22) {
-            HStack(alignment: .firstTextBaseline) {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text(tr("Historique", "History")).display(30)
-                    Text(tr("Gardé sur ce Mac uniquement.", "Kept on this Mac only.")).body(13).foregroundStyle(Ink.secondary)
-                }
-                Spacer()
-                if !core.state.history.isEmpty {
-                    Button(tr("Tout effacer", "Clear all")) { confirmClear = true }.buttonStyle(QuietButtonStyle(destructive: true))
-                }
-            }
-            Field(placeholder: tr("Rechercher dans les dictées", "Search dictations"), text: $query)
-            if entries.isEmpty {
-                Card {
-                    Text(query.isEmpty ? tr("Aucune dictée pour l'instant. Maintenez \(core.state.chord_label) dans n'importe quelle app.", "No dictations yet. Hold \(core.state.chord_label) in any app.")
-                         : tr("Aucun résultat.", "No results."))
-                        .body(13).foregroundStyle(Ink.secondary)
-                }
-            }
-            ForEach(groups(entries), id: \.0) { day, items in
-                VStack(alignment: .leading, spacing: 8) {
-                    Text(day.uppercased()).font(.system(size: 10.5, weight: .semibold)).tracking(0.6).foregroundStyle(Ink.muted)
+                } else {
                     Card(padding: 0) {
-                        ForEach(Array(items.enumerated()), id: \.element.id) { i, e in
-                            if i > 0 { Divider().overlay(Ink.hairline) }
-                            HistoryRow(entry: e, copied: copied == e.id, canRetranscribe: core.state.engine.ready) {
-                                NSPasteboard.general.clearContents()
-                                NSPasteboard.general.setString(e.text, forType: .string)
-                                withAnimation(.snappy) { copied = e.id }
-                                DispatchQueue.main.asyncAfter(deadline: .now() + 1.6) {
-                                    if copied == e.id { withAnimation(.snappy) { copied = nil } }
+                        ForEach(Array(trashed.enumerated()), id: \.element.id) { idx, note in
+                            if idx > 0 { Divider().overlay(Ink.hairline) }
+                            HStack(spacing: 12) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(note.title).body(13.5, weight: .medium).foregroundStyle(Ink.primary)
+                                    Text(note.date.formatted(date: .abbreviated, time: .shortened))
+                                        .body(11.5).foregroundStyle(Ink.muted)
                                 }
+                                Spacer()
+                                Button(tr("Restaurer", "Restore")) {
+                                    core.send("meeting_restore", ["id": note.id])
+                                    onOpenNote(note.id)
+                                }.buttonStyle(QuietButtonStyle())
+                                Button {
+                                    core.send("meeting_delete", ["id": note.id])
+                                } label: { Image(systemName: "trash") }
+                                .buttonStyle(QuietButtonStyle(destructive: true))
                             }
-                            .transition(.asymmetric(insertion: .move(edge: .top).combined(with: .opacity),
-                                                    removal: .opacity.combined(with: .scale(scale: 0.98))))
+                            .padding(.horizontal, 16).padding(.vertical, 12)
                         }
                     }
                 }
             }
+            .frame(maxWidth: 700, alignment: .leading)
+            .padding(.horizontal, 36).padding(.top, 32).padding(.bottom, 48)
+            .frame(maxWidth: .infinity, alignment: .center)
         }
-        .animation(.spring(response: 0.4, dampingFraction: 0.85), value: entries.map(\.id))
-        .alert(tr("Effacer tout l'historique ?", "Clear the whole history?"), isPresented: $confirmClear) {
-            Button(tr("Effacer", "Clear"), role: .destructive) { core.send("clear_history") }
+        .background(Ink.paper)
+        .alert(tr("Vider définitivement la corbeille ?", "Permanently empty trash?"), isPresented: $confirmEmpty) {
+            Button(tr("Vider", "Empty"), role: .destructive) { core.send("meeting_empty_trash") }
             Button(tr("Annuler", "Cancel"), role: .cancel) {}
         } message: {
-            Text(tr("Les textes et l'audio enregistrés seront supprimés de ce Mac.", "Saved texts and audio will be deleted from this Mac."))
-        }
-    }
-
-    private func groups(_ entries: [HistoryEntry]) -> [(String, [HistoryEntry])] {
-        let cal = Calendar.current
-        var out: [(String, [HistoryEntry])] = []
-        for e in entries {
-            let label: String
-            if cal.isDateInToday(e.date) { label = tr("Aujourd'hui", "Today") }
-            else if cal.isDateInYesterday(e.date) { label = tr("Hier", "Yesterday") }
-            else { label = e.date.formatted(.dateTime.weekday(.wide).day().month(.wide)) }
-            if out.last?.0 == label { out[out.count - 1].1.append(e) } else { out.append((label, [e])) }
-        }
-        return out
-    }
-}
-
-struct HistoryRow: View {
-    @EnvironmentObject var core: CoreModel
-    let entry: HistoryEntry
-    let copied: Bool
-    let canRetranscribe: Bool
-    let copy: () -> Void
-    @State private var hovered = false
-    @State private var showSpeakers = true
-
-    var body: some View {
-        let e = entry
-        HStack(alignment: .top, spacing: 14) {
-            Text(e.date.formatted(date: .omitted, time: .shortened))
-                .body(11.5).foregroundStyle(Ink.muted).frame(width: 44, alignment: .leading).padding(.top, 2)
-            VStack(alignment: .leading, spacing: 6) {
-                Text(e.text.isEmpty ? tr("(vide)", "(empty)") : e.text).body(13.5).foregroundStyle(Ink.primary).textSelection(.enabled)
-                    .fixedSize(horizontal: false, vertical: true)
-                if core.state.analysis_id == e.id || core.state.retranscribing_id == e.id {
-                    HStack {
-                        ProgressView().controlSize(.small)
-                        Text(core.state.analysis_id == e.id ? tr("Analyse des intervenants…", "Analyzing speakers…") : tr("Transcription…", "Transcribing…")).body(12)
-                    }
-                }
-                if !e.turns.isEmpty {
-                    DisclosureGroup(tr("Intervenants · \(Set(e.turns.map(\.speaker)).count)", "Speakers · \(Set(e.turns.map(\.speaker)).count)"), isExpanded: $showSpeakers) {
-                        VStack(alignment: .leading, spacing: 10) {
-                            ForEach(Array(e.turns.enumerated()), id: \.offset) { _, turn in
-                                VStack(alignment: .leading, spacing: 3) {
-                                    Text("\(turn.time) · \(turn.label)" + (turn.overlap ? tr(" · voix superposées", " · overlapping voices") : ""))
-                                        .body(11).foregroundStyle(Ink.muted)
-                                    Text(turn.text.isEmpty ? tr("Parole non transcrite", "Speech not transcribed") : turn.text)
-                                        .body(13).textSelection(.enabled)
-                                }
-                            }
-                            Button(tr("Copier avec les intervenants", "Copy with speakers")) {
-                                NSPasteboard.general.clearContents()
-                                NSPasteboard.general.setString(e.turns.map { "[\($0.time)] \($0.label): \($0.text)" }.joined(separator: "\n\n"), forType: .string)
-                            }.buttonStyle(QuietButtonStyle())
-                        }.padding(.top, 8)
-                    }
-                }
-                Text([e.app, String(format: "%.1f s", e.seconds), "\(e.millis) ms"].filter { !$0.isEmpty }.joined(separator: " · "))
-                    .body(11).foregroundStyle(Ink.muted)
-            }
-            Spacer(minLength: 8)
-            HStack(spacing: 6) {
-                Button(action: copy) {
-                    Label(copied ? tr("Copié", "Copied") : tr("Copier", "Copy"), systemImage: copied ? "checkmark" : "doc.on.doc")
-                        .labelStyle(.titleAndIcon)
-                        .contentTransition(.symbolEffect(.replace))
-                }
-                if e.has_audio && canRetranscribe {
-                    Button { core.send("retranscribe", ["id": e.id]) } label: { Image(systemName: "arrow.clockwise") }
-                        .help(tr("Re-transcrire depuis l'audio", "Re-transcribe from the audio"))
-                        .disabled(core.state.busy || core.state.analysis_id != nil || core.state.retranscribing_id != nil)
-                    Menu {
-                        Button(tr("Détecter automatiquement", "Detect automatically")) { core.send("analyze_speakers", ["id": e.id]) }
-                        ForEach(1...8, id: \.self) { count in
-                            Button(tr("\(count) intervenant(s)", "\(count) speaker(s)")) {
-                                core.send("analyze_speakers", ["id": e.id, "speakers": count])
-                            }
-                        }
-                    } label: { Image(systemName: "person.2.wave.2") }
-                        .help(core.state.speakers_ready ? tr("Identifier les intervenants", "Identify speakers") : tr("Installez les modèles d’intervenants dans les réglages", "Install speaker models in Settings"))
-                        .disabled(!core.state.speakers_ready || core.state.busy || core.state.analysis_id != nil || core.state.retranscribing_id != nil)
-                }
-                Button { core.send("delete", ["id": e.id]) } label: { Image(systemName: "trash") }
-                    .help(tr("Supprimer", "Delete"))
-            }
-            .buttonStyle(QuietButtonStyle())
-            // Les actions apparaissent au survol (restent si « Copié »).
-            .opacity(hovered || copied ? 1 : 0)
-            .offset(x: hovered || copied ? 0 : 6)
-        }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 12)
-        .background(hovered ? Ink.canvas.opacity(0.7) : .clear)
-        .contentShape(Rectangle())
-        .onHover { h in withAnimation(.easeOut(duration: 0.14)) { hovered = h } }
-    }
-}
-
-// MARK: - Dictionnaire
-
-struct DictionaryPage: View {
-    @EnvironmentObject var core: CoreModel
-    @State private var word = ""
-    @State private var from = ""
-    @State private var to = ""
-
-    var body: some View {
-        let prefs = core.state.prefs
-        VStack(alignment: .leading, spacing: 28) {
-            VStack(alignment: .leading, spacing: 6) {
-                Text(tr("Dictionnaire", "Dictionary")).display(30)
-                Text(tr("Noms propres, marques et jargon : transmis à Apple Intelligence lors de la reformulation pour garder votre orthographe.", "Names, brands and jargon: passed to Apple Intelligence during rewriting so your spelling is preserved."))
-                    .body(13).foregroundStyle(Ink.secondary).fixedSize(horizontal: false, vertical: true)
-            }
-            VStack(alignment: .leading, spacing: 12) {
-                SectionHeader(title: tr("Vocabulaire", "Vocabulary"))
-                HStack(spacing: 8) {
-                    Field(placeholder: tr("Ajouter un mot…", "Add a word…"), text: $word, onSubmit: addWord)
-                    Button(tr("Ajouter", "Add"), action: addWord).buttonStyle(BlackButtonStyle())
-                }
-                FlowLayout {
-                    ForEach(prefs.dictionary, id: \.self) { w in
-                        HStack(spacing: 6) {
-                            Text(w).body(12.5)
-                            Button { core.setPref("dictionary", prefs.dictionary.filter { $0 != w }) } label: {
-                                Image(systemName: "xmark").font(.system(size: 8.5, weight: .bold))
-                            }
-                            .buttonStyle(.plain).foregroundStyle(Ink.muted)
-                        }
-                        .foregroundStyle(Ink.primary)
-                        .padding(.horizontal, 10)
-                        .frame(height: 26)
-                        .background(Capsule().fill(Ink.canvas))
-                        .overlay(Capsule().stroke(Ink.hairline, lineWidth: 0.8))
-                        .transition(.scale(scale: 0.6).combined(with: .opacity))
-                    }
-                }
-                .animation(.spring(response: 0.35, dampingFraction: 0.7), value: prefs.dictionary)
-            }
-            VStack(alignment: .leading, spacing: 12) {
-                SectionHeader(title: tr("Corrections automatiques", "Automatic corrections"),
-                              subtitle: tr("Quand la transcription se trompe toujours de la même façon (« dictation » → « Diktation »).", "When transcription always gets a word wrong the same way (“dictation” → “Diktation”)."))
-                HStack(spacing: 8) {
-                    Field(placeholder: tr("Le moteur écrit…", "Engine writes…"), text: $from, onSubmit: addReplacement)
-                    Image(systemName: "arrow.right").foregroundStyle(Ink.muted)
-                    Field(placeholder: tr("Remplacer par…", "Replace with…"), text: $to, onSubmit: addReplacement)
-                    Button(tr("Ajouter", "Add"), action: addReplacement).buttonStyle(BlackButtonStyle())
-                }
-                if !prefs.replacements.isEmpty {
-                    Card(padding: 0) {
-                        ForEach(Array(prefs.replacements.enumerated()), id: \.offset) { i, r in
-                            if i > 0 { Divider().overlay(Ink.hairline) }
-                            HStack(spacing: 10) {
-                                Text(r.from).body(13).foregroundStyle(Ink.secondary)
-                                Image(systemName: "arrow.right").font(.system(size: 10)).foregroundStyle(Ink.muted)
-                                Text(r.to).body(13).foregroundStyle(Ink.primary)
-                                Spacer()
-                                Button {
-                                    var list = prefs.replacements
-                                    list.remove(at: i)
-                                    core.setReplacements(list)
-                                } label: { Image(systemName: "trash") }
-                                .buttonStyle(QuietButtonStyle())
-                            }
-                            .padding(.horizontal, 16)
-                            .frame(height: 44)
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    private func addWord() {
-        let w = word.trimmingCharacters(in: .whitespaces)
-        guard !w.isEmpty else { return }
-        var list = core.state.prefs.dictionary
-        if !list.contains(where: { $0.caseInsensitiveCompare(w) == .orderedSame }) { list.append(w) }
-        core.setPref("dictionary", list)
-        word = ""
-    }
-
-    private func addReplacement() {
-        let f = from.trimmingCharacters(in: .whitespaces)
-        guard !f.isEmpty else { return }
-        core.setReplacements(core.state.prefs.replacements + [Replacement(from: f, to: to.trimmingCharacters(in: .whitespaces))])
-        from = ""
-        to = ""
-    }
-}
-
-// MARK: - Raccourcis vocaux
-
-struct SnippetsPage: View {
-    @EnvironmentObject var core: CoreModel
-    @State private var trigger = ""
-    @State private var text = ""
-
-    var body: some View {
-        let snippets = core.state.prefs.snippets
-        VStack(alignment: .leading, spacing: 28) {
-            VStack(alignment: .leading, spacing: 6) {
-                Text(tr("Raccourcis vocaux", "Voice shortcuts")).display(30)
-                Text(tr("Dites une phrase, Diktation insère le texte enregistré : adresse, signature, lien, modèle de réponse…", "Say a phrase and Diktation inserts the saved text: address, signature, link, canned reply…"))
-                    .body(13).foregroundStyle(Ink.secondary).fixedSize(horizontal: false, vertical: true)
-            }
-            Card {
-                VStack(alignment: .leading, spacing: 10) {
-                    Text(tr("QUAND JE DIS", "WHEN I SAY")).font(.system(size: 10, weight: .semibold)).tracking(0.6).foregroundStyle(Ink.muted)
-                    Field(placeholder: tr("mon adresse mail", "my email address"), text: $trigger)
-                    Text(tr("INSÉRER", "INSERT")).font(.system(size: 10, weight: .semibold)).tracking(0.6).foregroundStyle(Ink.muted).padding(.top, 4)
-                    TextEditor(text: $text)
-                        .font(.system(size: 13))
-                        .scrollContentBackground(.hidden)
-                        .padding(6)
-                        .frame(height: 76)
-                        .background(RoundedRectangle(cornerRadius: 6).fill(Ink.paper))
-                        .overlay(RoundedRectangle(cornerRadius: 6).stroke(Ink.hairline, lineWidth: 0.8))
-                    HStack {
-                        Spacer()
-                        Button(tr("Ajouter le raccourci", "Add shortcut"), action: add).buttonStyle(BlackButtonStyle())
-                    }
-                }
-            }
-            if !snippets.isEmpty {
-                VStack(alignment: .leading, spacing: 10) {
-                    SectionHeader(title: tr("Enregistrés", "Saved"))
-                    Card(padding: 0) {
-                        ForEach(Array(snippets.enumerated()), id: \.offset) { i, s in
-                            if i > 0 { Divider().overlay(Ink.hairline) }
-                            HStack(alignment: .top, spacing: 12) {
-                                VStack(alignment: .leading, spacing: 4) {
-                                    Text(tr("« \(s.trigger) »", "“\(s.trigger)”")).body(12.5, weight: .medium).foregroundStyle(Ink.indigo)
-                                    Text(s.text).body(13).foregroundStyle(Ink.primary).fixedSize(horizontal: false, vertical: true)
-                                }
-                                Spacer()
-                                Button {
-                                    var list = snippets
-                                    list.remove(at: i)
-                                    core.setSnippets(list)
-                                } label: { Image(systemName: "trash") }
-                                .buttonStyle(QuietButtonStyle())
-                            }
-                            .padding(16)
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    private func add() {
-        let t = trigger.trimmingCharacters(in: .whitespaces)
-        guard !t.isEmpty, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
-        core.setSnippets(core.state.prefs.snippets + [Snippet(trigger: t, text: text)])
-        trigger = ""
-        text = ""
-    }
-}
-
-// MARK: - Style (Apple Intelligence)
-
-struct StylePage: View {
-    @EnvironmentObject var core: CoreModel
-
-    var body: some View {
-        let s = core.state
-        VStack(alignment: .leading, spacing: 28) {
-            VStack(alignment: .leading, spacing: 10) {
-                Tag(text: tr("Apple Intelligence · sur le Mac", "Apple Intelligence · on this Mac"))
-                Text(tr("Style", "Style")).display(30)
-                Text(tr("Diktation met la dictée au propre selon l'app où vous écrivez. Le modèle d'Apple tourne sur ce Mac : rien n'est envoyé.", "Diktation cleans up your dictation for the app you're writing in. Apple's model runs on this Mac: nothing is sent."))
-                    .body(13).foregroundStyle(Ink.secondary).fixedSize(horizontal: false, vertical: true)
-            }
-            if (s.prefs.rewrite || s.prefs.command) && s.llm.state == "unavailable" {
-                Card {
-                    HStack(spacing: 10) {
-                        Image(systemName: "exclamationmark.circle").foregroundStyle(Ink.coral)
-                        Text(s.llm.reason).body(12.5).foregroundStyle(Ink.primary)
-                    }
-                }
-            }
-            Card(padding: 4) {
-                ToggleRow(title: tr("Reformuler selon l'app", "Rewrite for each app"), hint: tr("Ton choisi par catégorie ci-dessous ; « Tel quel » colle la dictée brute", "Tone set per category below; “As is” pastes the raw dictation"),
-                          isOn: s.prefs.rewrite) { core.setPref("rewrite", $0) }
-                    .padding(.horizontal, 12)
-            }
-            VStack(spacing: 12) {
-                ForEach(s.categories) { cat in
-                    Card {
-                        HStack(alignment: .center) {
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text(cat.label).body(14, weight: .medium).foregroundStyle(Ink.primary)
-                                Text(cat.examples).body(11.5).foregroundStyle(Ink.muted)
-                            }
-                            Spacer()
-                            HStack(spacing: 5) {
-                                ForEach(s.tones) { tone in
-                                    Chip(label: tone.label, active: cat.tone == tone.id) {
-                                        core.setTone(category: cat.id, tone: tone.id)
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    .opacity(s.prefs.rewrite ? 1 : 0.45)
-                    .disabled(!s.prefs.rewrite)
-                }
-            }
-            VStack(alignment: .leading, spacing: 12) {
-                SectionHeader(title: tr("Mode commande", "Command mode"),
-                              subtitle: tr("Sélectionnez du texte, maintenez le raccourci et dites quoi en faire (« rends ça plus poli », « traduis en anglais »). Sans sélection, Diktation rédige ce que vous demandez.", "Select text, hold the shortcut and say what to do with it (“make it more polite”, “translate to French”). With nothing selected, Diktation writes what you ask for."))
-                Card(padding: 4) {
-                    ToggleRow(title: tr("Activer le mode commande", "Enable command mode"), hint: tr("La sélection est remplacée par le résultat", "The selection is replaced by the result"),
-                              isOn: s.prefs.command) { core.setPref("command", $0) }
-                        .padding(.horizontal, 12)
-                    Divider().overlay(Ink.hairline)
-                    ChordRecorderRow(title: tr("Raccourci", "Shortcut"), label: s.command_chord_label, recording: s.recording_command,
-                                     command: "record_command")
-                        .padding(.horizontal, 12)
-                        .opacity(s.prefs.command ? 1 : 0.45)
-                        .disabled(!s.prefs.command)
-                }
-            }
-        }
-    }
-}
-
-struct ChordRecorderRow: View {
-    @EnvironmentObject var core: CoreModel
-    let title: String
-    let label: String
-    let recording: Bool
-    let command: String
-
-    var body: some View {
-        HStack(spacing: 12) {
-            Text(title).body(13).foregroundStyle(Ink.primary)
-            Spacer()
-            Group {
-                if recording {
-                    ListeningLabel()
-                } else {
-                    ChordView(label: label).transition(.scale(scale: 0.85).combined(with: .opacity))
-                }
-            }
-            .animation(.spring(response: 0.3, dampingFraction: 0.75), value: recording)
-            .animation(.spring(response: 0.3, dampingFraction: 0.75), value: label)
-            Button(recording ? tr("Annuler", "Cancel") : tr("Modifier", "Change")) { core.send(command, ["on": !recording]) }
-                .buttonStyle(QuietButtonStyle())
-        }
-        .padding(.vertical, 10)
-    }
-}
-
-/// « Appuyez sur les touches… » qui pulse pendant l'enregistrement d'un raccourci.
-struct ListeningLabel: View {
-    var body: some View {
-        HStack(spacing: 6) {
-            Oscillator(period: 1.2, autoreverses: true) { phase in
-                Circle().fill(Ink.indigo).frame(width: 6, height: 6).opacity(0.25 + 0.75 * phase)
-            }
-            Text(tr("Appuyez sur les touches…", "Press the keys…")).body(12).foregroundStyle(Ink.indigo)
-        }
-        .transition(.opacity)
-    }
-}
-
-/// Choix du micro : celui du système ou un micro précis. La liste est relue
-/// à l'ouverture de la page et sur demande (micro branché entre-temps).
-struct MicrophonePicker: View {
-    @EnvironmentObject var core: CoreModel
-
-    var body: some View {
-        let s = core.state
-        let chosen = s.prefs.microphone
-        let systemLabel = tr("Micro du système", "System microphone") + (s.default_microphone.map { " · \($0)" } ?? "")
-        VStack(alignment: .leading, spacing: 0) {
-            row(systemLabel, icon: "gearshape", selected: chosen.isEmpty) { core.setPref("microphone", "") }
-            ForEach(s.microphones, id: \.self) { name in
-                Divider().overlay(Ink.hairline)
-                row(name, icon: icon(for: name), selected: chosen == name) { core.setPref("microphone", name) }
-            }
-            if !chosen.isEmpty && !s.microphones.isEmpty && !s.microphones.contains(chosen) {
-                Divider().overlay(Ink.hairline)
-                row(chosen + tr(" (débranché)", " (unplugged)"), icon: "mic.slash", selected: true, dimmed: true) {}
-            }
-            Divider().overlay(Ink.hairline)
-            HStack {
-                Spacer()
-                Button(tr("Actualiser la liste", "Refresh list")) { core.send("list_mics") }
-                    .buttonStyle(QuietButtonStyle())
-            }
-            .padding(.vertical, 8)
-        }
-        .onAppear { core.send("list_mics") }
-    }
-
-    private func row(_ label: String, icon: String, selected: Bool, dimmed: Bool = false, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            HStack(spacing: 10) {
-                Image(systemName: icon).font(.system(size: 13)).frame(width: 18).foregroundStyle(Ink.secondary)
-                Text(label).body(13).foregroundStyle(dimmed ? Ink.muted : Ink.primary).lineLimit(1)
-                Spacer()
-                if selected {
-                    Image(systemName: "checkmark").font(.system(size: 12, weight: .semibold)).foregroundStyle(Ink.primary)
-                        .transition(.scale.combined(with: .opacity))
-                }
-            }
-            .padding(.vertical, 10)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(PressStyle())
-        .animation(.snappy(duration: 0.2), value: selected)
-    }
-
-    private func icon(for name: String) -> String {
-        let n = name.lowercased()
-        if n.contains("airpods") || n.contains("headphone") || n.contains("casque") || n.contains("beats") { return "headphones" }
-        if n.contains("macbook") || n.contains("intégré") || n.contains("built-in") { return "laptopcomputer" }
-        if n.contains("iphone") { return "iphone" }
-        return "mic"
-    }
-}
-
-/// Catalogue des modèles : choisir un modèle installé, ou en télécharger un
-/// (un seul téléchargement à la fois, il continue si on change de page).
-struct ModelPicker: View {
-    @EnvironmentObject var core: CoreModel
-    @ObservedObject private var downloader = ModelDownloader.shared
-
-    var body: some View {
-        let s = core.state
-        let current = s.models.first(where: \.loaded)?.file ?? s.prefs.model
-        VStack(alignment: .leading, spacing: 0) {
-            ForEach(Array(s.catalog.enumerated()), id: \.element.id) { i, m in
-                if i > 0 { Divider().overlay(Ink.hairline) }
-                row(m, selected: m.installed && m.file == current, s: s)
-            }
-            Text(tr("Cohere Transcribe 2 tourne localement en FP16 sur le GPU Apple Silicon (MLX) : instantané en dictée comme en réunion, sans rien envoyer sur le réseau.",
-                    "Cohere Transcribe 2 runs locally in FP16 on the Apple Silicon GPU (MLX): instant for dictation and meetings, with nothing sent over the network."))
-                .body(11.5).foregroundStyle(Ink.muted).fixedSize(horizontal: false, vertical: true)
-                .padding(.vertical, 10)
-        }
-    }
-
-    @ViewBuilder
-    private func row(_ m: CatalogModel, selected: Bool, s: AppState) -> some View {
-        let downloading = downloader.model?.file == m.file && downloader.isActive
-        let failed: String? = {
-            if downloader.model?.file == m.file, case .failed(let msg) = downloader.phase { return msg }
-            return nil
-        }()
-        HStack(alignment: .center, spacing: 12) {
-            Image(systemName: selected ? "checkmark.circle.fill" : (m.installed ? "circle" : "arrow.down.circle"))
-                .font(.system(size: 15))
-                .foregroundStyle(selected ? Ink.primary : Ink.muted)
-                .contentTransition(.symbolEffect(.replace))
-            VStack(alignment: .leading, spacing: 3) {
-                Text(m.title).body(13, weight: selected ? .medium : .regular).foregroundStyle(Ink.primary)
-                if downloading {
-                    VStack(alignment: .leading, spacing: 4) {
-                        ProgressView(value: downloader.progress).progressViewStyle(.linear).tint(Ink.primary).frame(maxWidth: 260)
-                        Text(downloader.phase == .verifying ? tr("Vérification et installation…", "Verifying and installing…")
-                             : "\(ModelDownloader.format(bytes: downloader.received)) / \(ModelDownloader.format(bytes: downloader.total))"
-                               + (downloader.speed > 0 ? " · " + ModelDownloader.format(speed: downloader.speed) : ""))
-                            .body(11).foregroundStyle(Ink.muted)
-                    }
-                } else if let failed {
-                    Text(failed).body(11).foregroundStyle(Ink.coral).lineLimit(2)
-                } else {
-                    Text([ModelDownloader.format(bytes: m.bytes),
-                          m.subtitle.isEmpty ? nil : m.subtitle,
-                          m.supports_language ? nil : tr("ne prend pas en charge la langue choisie", "doesn't support the chosen language")]
-                        .compactMap { $0 }.joined(separator: " · "))
-                        .body(11).foregroundStyle(m.supports_language ? Ink.muted : Ink.coral)
-                }
-            }
-            Spacer()
-            if downloading {
-                Button(tr("Pause", "Pause")) { downloader.cancel() }.buttonStyle(QuietButtonStyle())
-            } else if m.installed {
-                if !selected {
-                    Button(tr("Utiliser", "Use")) { core.setPref("model", m.file) }.buttonStyle(QuietButtonStyle())
-                }
-            } else {
-                Button(failed != nil || (downloader.model?.file == m.file && downloader.phase == .cancelled)
-                       ? tr("Reprendre", "Resume") : tr("Télécharger", "Download")) {
-                    if downloader.model?.file == m.file { downloader.retry() } else { downloader.start(m, into: s.install_dir) }
-                }
-                .buttonStyle(QuietButtonStyle())
-                .disabled(downloader.isActive)
-            }
-        }
-        .padding(.vertical, 10)
-        .animation(.snappy(duration: 0.2), value: selected)
-    }
-}
-
-// MARK: - Réglages
-
-struct SettingsPage: View {
-    @EnvironmentObject var core: CoreModel
-
-    var body: some View {
-        let s = core.state
-        VStack(alignment: .leading, spacing: 28) {
-            Text(tr("Réglages", "Settings")).display(30)
-
-            group(tr("Mises à jour", "Updates")) { UpdateSettings() }
-
-            group(tr("Raccourci", "Shortcut"), subtitle: tr("Modificateurs seuls : fn, ⌃, ⌥, ⌘, ⇧, ⌥ droite, ⌘ droite.", "Modifier keys only: fn, ⌃, ⌥, ⌘, ⇧, right ⌥, right ⌘.")) {
-                ChordRecorderRow(title: tr("Dictée", "Dictation"), label: s.chord_label, recording: s.recording_chord, command: "record_chord")
-            }
-
-            group(tr("Micro", "Microphone"),
-                  subtitle: tr("Si le micro choisi est débranché, Diktation utilise celui du système.",
-                               "If the chosen microphone is unplugged, Diktation falls back to the system one.")) {
-                MicrophonePicker()
-            }
-
-            group(tr("Langue", "Language")) {
-                FlowLayout {
-                    ForEach(s.languages) { l in
-                        Chip(label: l.label, active: s.prefs.language == l.code) { core.setPref("language", l.code) }
-                    }
-                }
-                .padding(.vertical, 10)
-            }
-
-            group(tr("Modèle de transcription", "Transcription model"), subtitle: s.engine.status) {
-                ModelPicker()
-            }
-
-            group(tr("Intervenants", "Speakers"), subtitle: tr("Analyse locale à la demande depuis l’historique. Gardez l’audio pour l’utiliser. Les numéros sont propres à chaque enregistrement ; les voix superposées peuvent être imprécises.", "Local analysis on demand from History. Keep audio to use it. Numbers belong to each recording; overlapping speech can be inaccurate.")) {
-                SpeakerModelsView()
-            }
-
-            group(tr("Texte", "Text")) {
-                ToggleRow(title: tr("Retirer les hésitations", "Remove filler words"), hint: tr("« euh », « heu », « hum »…", "“um”, “uh”, “hmm”…"), isOn: s.prefs.remove_fillers) {
-                    core.setPref("remove_fillers", $0)
-                }
-                Divider().overlay(Ink.hairline)
-                ToggleRow(title: tr("Commandes vocales", "Voice commands"), hint: tr("« à la ligne », « nouveau paragraphe »", "“new line”, “new paragraph”"), isOn: s.prefs.voice_commands) {
-                    core.setPref("voice_commands", $0)
-                }
-                Divider().overlay(Ink.hairline)
-                ToggleRow(title: tr("Restaurer le presse-papiers", "Restore the clipboard"), hint: tr("Remet l'ancien contenu après le collage", "Puts the previous content back after pasting"),
-                          isOn: s.prefs.restore_clipboard) { core.setPref("restore_clipboard", $0) }
-            }
-
-            group(tr("Confidentialité et sons", "Privacy and sounds")) {
-                ToggleRow(title: tr("Sons", "Sounds"), hint: tr("Petit son au début et à la fin", "A short sound at start and end"), isOn: s.prefs.sounds) { core.setPref("sounds", $0) }
-                Divider().overlay(Ink.hairline)
-                ToggleRow(title: tr("Garder l'audio", "Keep audio"), hint: tr("Permet de re-transcrire depuis l'historique", "Lets you re-transcribe from the history"), isOn: s.prefs.keep_audio) {
-                    core.setPref("keep_audio", $0)
-                }
-                Divider().overlay(Ink.hairline)
-                ToggleRow(title: tr("Suppression automatique", "Auto-delete"), hint: tr("Efface l'historique et l'audio de plus de 24 h", "Deletes history and audio older than 24 h"),
-                          isOn: s.prefs.auto_delete) { core.setPref("auto_delete", $0) }
-            }
-
-            VStack(alignment: .leading, spacing: 6) {
-                Text(tr("Données : \(s.data_dir)", "Data: \(s.data_dir)")).body(11.5).foregroundStyle(Ink.muted).textSelection(.enabled)
-                Text(tr("Modèles cherchés dans : ", "Models are looked up in: ") + s.model_dirs.joined(separator: " · ")).body(11.5).foregroundStyle(Ink.muted)
-                    .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
-            }
-        }
-    }
-
-    private func group<Content: View>(_ title: String, subtitle: String? = nil, @ViewBuilder content: () -> Content) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            SectionHeader(title: title, subtitle: subtitle)
-            Card(padding: 4) {
-                VStack(alignment: .leading, spacing: 0) { content() }.padding(.horizontal, 12)
-            }
+            Text(tr("Les notes et leurs enregistrements audio seront supprimés de ce Mac.", "Notes and their audio recordings will be permanently deleted."))
         }
     }
 }

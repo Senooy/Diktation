@@ -53,7 +53,7 @@ struct OnboardingView: View {
         }
         .frame(minWidth: 820, minHeight: 560)
         .ignoresSafeArea()
-        .preferredColorScheme(.light)
+        .preferredColorScheme(AppAppearance.colorScheme(for: core.state.prefs.theme))
         .onAppear(perform: pickDefaultModel)
         .onChange(of: core.state.catalog) { _, _ in pickDefaultModel() }
     }
@@ -299,24 +299,6 @@ struct CheckBadge: View {
         .scaleEffect(shown || reduceMotion ? 1 : 0.4)
         .opacity(shown || reduceMotion ? 1 : 0)
         .onAppear { withAnimation(.spring(response: 0.38, dampingFraction: 0.6)) { shown = true } }
-    }
-}
-
-/// Avertissement corail avec action.
-struct NoticeBox: View {
-    let text: String
-    var action: String? = nil
-    var run: () -> Void = {}
-    var body: some View {
-        HStack(alignment: .center, spacing: 12) {
-            Image(systemName: "exclamationmark.circle").foregroundStyle(Ink.coral)
-            Text(text).body(12.5).foregroundStyle(Ink.primary).fixedSize(horizontal: false, vertical: true)
-            Spacer(minLength: 8)
-            if let action { Button(action, action: run).buttonStyle(BlackButtonStyle()) }
-        }
-        .padding(14)
-        .background(RoundedRectangle(cornerRadius: 10).fill(Ink.coral.opacity(0.06)))
-        .overlay(RoundedRectangle(cornerRadius: 10).stroke(Ink.coral.opacity(0.25), lineWidth: 0.8))
     }
 }
 

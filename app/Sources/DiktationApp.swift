@@ -3,6 +3,13 @@
 import AppKit
 import SwiftUI
 
+extension Notification.Name {
+    static let diktationOpenSearch = Notification.Name("diktation.openSearch")
+    static let diktationNewNote = Notification.Name("diktation.newNote")
+    static let diktationOpenChat = Notification.Name("diktation.openChat")
+    static let diktationOpenSettings = Notification.Name("diktation.openSettings")
+}
+
 @main
 struct DiktationApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) var delegate
@@ -34,9 +41,25 @@ struct DiktationApp: App {
             .onDisappear { NSApp.setActivationPolicy(.accessory) }
         }
         .windowStyle(.hiddenTitleBar)
-        .defaultSize(width: 1120, height: 760)
+        .defaultSize(width: 1180, height: 800)
         .commands {
             CommandGroup(after: .appInfo) { UpdateMenuButton().environmentObject(core) }
+            CommandGroup(replacing: .newItem) {
+                Button(tr("Nouvelle note", "New note")) {
+                    NotificationCenter.default.post(name: .diktationNewNote, object: nil)
+                }.keyboardShortcut("n", modifiers: .command)
+                Button(tr("Rechercher…", "Quick search…")) {
+                    NotificationCenter.default.post(name: .diktationOpenSearch, object: nil)
+                }.keyboardShortcut("k", modifiers: .command)
+                Button(tr("Ouvrir le Chat", "Open Chat")) {
+                    NotificationCenter.default.post(name: .diktationOpenChat, object: nil)
+                }.keyboardShortcut("j", modifiers: .command)
+            }
+            CommandGroup(replacing: .appSettings) {
+                Button(tr("Réglages…", "Settings…")) {
+                    NotificationCenter.default.post(name: .diktationOpenSettings, object: nil)
+                }.keyboardShortcut(",", modifiers: .command)
+            }
         }
 
         MenuBarExtra {

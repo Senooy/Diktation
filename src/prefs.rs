@@ -69,6 +69,21 @@ pub struct Prefs {
     pub command_chord: Chord,
     /// Micro choisi (nom CoreAudio) ; vide : micro du système.
     pub microphone: String,
+    /// Thème visuel : `"dark"` (par défaut), `"light"` ou `"system"`.
+    pub theme: String,
+    /// Moteur IA pour Enhance / Recettes / Chat : `"auto"`, `"apple"`,
+    /// `"claude_cli"`, `"agy_cli"`, `"codex_cli"`, `"ollama"`, `"anthropic_api"`, `"openai_api"`.
+    pub ai_provider: String,
+    /// Modèle IA optionnel (ex. `claude-sonnet-4-5`, `gpt-5`, `llama3.2`).
+    pub ai_model: String,
+    /// URL d'endpoint pour Ollama ou API compatible OpenAI.
+    pub ai_endpoint: String,
+    /// Synchroniser Apple Calendar localement (EventKit).
+    pub apple_calendar_enabled: bool,
+    /// Adresse(s) iCal secrète(s) Google Agenda (`.ics`, une par ligne).
+    pub google_calendar_ics: String,
+    /// Afficher la pastille flottante discrète (Nub) pendant une réunion.
+    pub show_nub: bool,
 }
 
 impl Default for Prefs {
@@ -92,6 +107,13 @@ impl Default for Prefs {
             command: true,
             command_chord: Chord { keys: vec![Key::Fn, Key::Control] },
             microphone: String::new(),
+            theme: "dark".into(),
+            ai_provider: "auto".into(),
+            ai_model: String::new(),
+            ai_endpoint: "http://127.0.0.1:11434".into(),
+            apple_calendar_enabled: true,
+            google_calendar_ics: String::new(),
+            show_nub: true,
         }
     }
 }

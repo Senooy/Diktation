@@ -15,7 +15,8 @@ cargo build --release --locked
 # objc2) : `cargo rustc --release --lib --crate-type staticlib -- --print native-static-libs`.
 LIBS="-framework AppKit -framework CoreGraphics -framework QuartzCore -framework Foundation \
   -framework CoreFoundation -framework Accelerate -framework Metal -framework MetalKit \
-  -framework AudioToolbox -framework CoreAudio -framework ApplicationServices -lc++ -liconv -lobjc"
+  -framework AudioToolbox -framework CoreAudio -framework ApplicationServices \
+  -framework EventKit -framework Security -lc++ -liconv -lobjc"
 # Interface (SwiftUI).
 rm -f target/Diktation
 swiftc -O -swift-version 5 -parse-as-library -target arm64-apple-macos14.0 \
@@ -53,6 +54,8 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>NSMicrophoneUsageDescription</key><string>Diktation écoute le micro pendant vos dictées et réunions. L'audio reste sur ce Mac.</string>
   <key>NSScreenCaptureUsageDescription</key><string>Diktation capture le son du Mac pendant une réunion en visioconférence. Aucune vidéo n’est conservée.</string>
   <key>NSAppleEventsUsageDescription</key><string>Diktation colle le texte dicté dans l'app active.</string>
+  <key>NSCalendarsUsageDescription</key><string>Diktation lit vos réunions à venir pour préparer vos notes en un clic.</string>
+  <key>NSCalendarsFullAccessUsageDescription</key><string>Diktation lit vos réunions à venir pour préparer vos notes en un clic.</string>
 </dict></plist>
 PLIST
 python3 - "$APP/Contents/Info.plist" <<'PYPLIST'

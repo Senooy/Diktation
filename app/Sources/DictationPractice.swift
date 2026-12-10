@@ -36,17 +36,18 @@ struct DictationPractice: View {
                     Text(tr("Par exemple : « On se retrouve demain à dix heures. »", "For example: “Let’s meet tomorrow at ten.”"))
                         .body(14).foregroundStyle(Ink.muted).padding(14).allowsHitTesting(false)
                 }
-                TextEditor(text: $text).font(BrandFont.text(15)).lineSpacing(4)
+                TextEditor(text: $text).font(BrandFont.text(15)).foregroundStyle(Ink.primary).lineSpacing(4)
                     .scrollContentBackground(.hidden).padding(8).focused($focused)
                     .accessibilityLabel(tr("Champ d’essai de dictée", "Dictation practice field"))
-            }.frame(height: 140).background(.white.opacity(0.85), in: RoundedRectangle(cornerRadius: 18))
-                .overlay(RoundedRectangle(cornerRadius: 18).stroke(Ink.indigo.opacity(focused ? 0.5 : 0.12), lineWidth: 1))
+            }.frame(height: 140).background(Ink.canvas, in: RoundedRectangle(cornerRadius: 14))
+                .overlay(RoundedRectangle(cornerRadius: 14).stroke(focused ? Ink.indigo.opacity(0.6) : Ink.hairline, lineWidth: 1))
             HStack {
                 Text(tr("Astuce : deux appuis pour dicter les mains libres.", "Tip: press twice for hands-free dictation.")).body(11).foregroundStyle(Ink.secondary)
                 Spacer()
                 Button(tr("Compris !", "Got it!")) { dismiss() }.buttonStyle(BlackButtonStyle())
             }
-        }.padding(32).frame(width: 570).background(AuroraBackdrop()).preferredColorScheme(.light)
+        }.padding(32).frame(width: 570).background(Ink.paper)
+            .preferredColorScheme(AppAppearance.colorScheme(for: core.state.prefs.theme))
             .onAppear { focused = true }
     }
 }

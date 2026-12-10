@@ -57,7 +57,12 @@ final class MeetingCapture: ObservableObject {
                 try Task.checkCancellation()
                 let core = CoreModel.shared
                 core.sendRaw("meeting_start", ["id": id, "speakers": speakers, "source": "microphone_system"])
-                core.refresh()
+                // Wait briefly for the async Rust command queue to process meeting_start.
+                for _ in 0..<25 {
+                    core.refresh()
+                    if core.state.meetings.recording_id == id || core.state.meetings.error != nil { break }
+                    try? await Task.sleep(for: .milliseconds(20))
+                }
                 guard core.state.meetings.recording_id == id else {
                     throw CaptureFailure(core.state.meetings.error ?? tr("La réunion n’a pas pu démarrer.", "The meeting could not start."))
                 }

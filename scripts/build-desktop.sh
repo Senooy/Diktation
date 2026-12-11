@@ -28,11 +28,16 @@ if [ "$(uname -s)" = "Darwin" ]; then
   cp target/release/diktation-desktop "$APP/Contents/MacOS/Diktation"
   cp src-tauri/icons/icon.icns "$APP/Contents/Resources/AppIcon.icns"
 
-  # Shaders Metal MLX FP16 dans Contents/Resources (requis par codesign --strict)
-  METALLIB=$(find target/release -name "mlx.metallib" -maxdepth 3 2>/dev/null | head -1 || true)
-  if [ -n "$METALLIB" ]; then
-    cp "$METALLIB" "$APP/Contents/Resources/mlx.metallib"
+  # Shaders Metal MLX FP16 dans Contents/Resources (requis par codesign --strict et chargé par MLX)
+  METALLIB="target/release/mlx.metallib"
+  if [ ! -f "$METALLIB" ]; then
+    METALLIB=$(find target/release -name "mlx.metallib" -maxdepth 3 2>/dev/null | head -1 || true)
   fi
+  if [ -z "$METALLIB" ] || [ ! -s "$METALLIB" ]; then
+    echo "ERREUR : mlx.metallib introuvable dans target/release !" >&2
+    exit 1
+  fi
+  cp "$METALLIB" "$APP/Contents/Resources/mlx.metallib"
 
   # Helper local Apple Intelligence
   if [ -f llm/main.swift ]; then

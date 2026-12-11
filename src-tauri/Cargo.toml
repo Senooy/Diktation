@@ -1,6 +1,6 @@
 [package]
 name = "diktation-desktop"
-version = "2.0.0"
+version = "2.0.1"
 description = "Diktation — Local-first AI notepad & SOTA voice dictation (macOS, Windows, Linux)"
 authors = ["Younes Khelifi"]
 edition = "2024"

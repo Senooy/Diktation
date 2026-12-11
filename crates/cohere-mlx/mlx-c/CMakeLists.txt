@@ -37,6 +37,26 @@ else()
     GIT_REPOSITORY "https://github.com/ml-explore/mlx.git"
     GIT_TAG v0.30.6)
   FetchContent_MakeAvailable(mlx)
+
+  # Ensure macOS .app bundles find Contents/Resources/mlx.metallib without
+  # relying on the build-time hardcoded METAL_PATH (which only exists on the
+  # build machine and causes an immediate crash on end-user Macs).
+  set(_mlx_device_cpp "${mlx_SOURCE_DIR}/mlx/backend/metal/device.cpp")
+  if(APPLE AND EXISTS "${_mlx_device_cpp}")
+    file(READ "${_mlx_device_cpp}" _mlx_device_src)
+    string(FIND "${_mlx_device_src}" "../Resources/mlx.metallib" _already_patched)
+    if(_already_patched EQUAL -1)
+      set(_mlx_anchor "  std::tie(lib, error[1]) = load_colocated_library(device, \"Resources/mlx\");\n  if (lib) {\n    return lib;\n  }")
+      string(FIND "${_mlx_device_src}" "${_mlx_anchor}" _anchor_pos)
+      if(_anchor_pos EQUAL -1)
+        message(FATAL_ERROR "Failed to locate metallib lookup anchor in ${_mlx_device_cpp}")
+      endif()
+      set(_mlx_replacement "${_mlx_anchor}\n\n  // Standard macOS .app bundle layout: Contents/MacOS/<exe> -> Contents/Resources/mlx.metallib\n  {\n    auto [app_lib, app_err] = load_colocated_library(device, \"../Resources/mlx.metallib\");\n    if (app_lib) {\n      return app_lib;\n    }\n  }\n  if (auto* main_bundle = NS::Bundle::mainBundle()) {\n    if (auto* res_url = main_bundle->resourceURL()) {\n      std::string res_path = std::string(res_url->fileSystemRepresentation()) + \"/mlx.metallib\";\n      auto [bundle_lib, bundle_err] = load_library_from_path(device, res_path.c_str());\n      if (bundle_lib) {\n        return bundle_lib;\n      }\n    }\n  }")
+      string(REPLACE "${_mlx_anchor}" "${_mlx_replacement}" _mlx_device_src "${_mlx_device_src}")
+      file(WRITE "${_mlx_device_cpp}" "${_mlx_device_src}")
+      message(STATUS "Patched ${_mlx_device_cpp} for macOS .app Contents/Resources/mlx.metallib lookup")
+    endif()
+  endif()
 endif()
 
 # ----------------------------- lib -----------------------------

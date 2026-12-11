@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use diktation::core::{read_selection, rewrite, run_command};
 use diktation::engine::{self, Engine};
 use diktation::prefs::Prefs;
-use diktation::{assist, audio, llm, macos, text};
+use diktation::{assist, audio, llm, platform, text};
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -95,17 +95,17 @@ fn cli_command(instruction: &str, selection: Option<&str>) {
 
 fn cli_selection() {
     std::thread::sleep(Duration::from_secs(1));
-    macos::enable_accessibility_tree(&macos::frontmost_bundle_id().unwrap_or_default());
+    platform::enable_accessibility_tree(&platform::frontmost_bundle_id().unwrap_or_default());
     std::thread::sleep(Duration::from_millis(1500));
     let t = Instant::now();
     let selection = read_selection();
-    let how = match macos::selected_text() {
-        macos::Selection::Text(_) => "Accessibilité",
-        macos::Selection::Empty => "Accessibilité (vide)",
-        macos::Selection::Unknown => "indisponible",
+    let how = match platform::selected_text() {
+        platform::Selection::Text(_) => "Accessibilité",
+        platform::Selection::Empty => "Accessibilité (vide)",
+        platform::Selection::Unknown => "indisponible",
     };
-    let bundle_id = macos::frontmost_bundle_id().unwrap_or_default();
-    let title = macos::front_window_title();
+    let bundle_id = platform::frontmost_bundle_id().unwrap_or_default();
+    let title = platform::front_window_title();
     println!("{selection:?} (lue en {} ms, Accessibilité ensuite : {how})", t.elapsed().as_millis());
     println!("fenêtre {title:?} → {}", assist::category_in(&bundle_id, title.as_deref()).label());
 }

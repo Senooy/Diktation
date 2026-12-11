@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>NSMicrophoneUsageDescription</key>
+  <string>Diktation utilise votre microphone pour la dictée vocale et la prise de notes de réunion en local.</string>
+  <key>NSCalendarsUsageDescription</key>
+  <string>Diktation affiche vos prochaines réunions dans la section À venir pour préparer vos notes en un clic.</string>
+  <key>NSCalendarsFullAccessUsageDescription</key>
+  <string>Diktation affiche vos prochaines réunions dans la section À venir pour préparer vos notes en un clic.</string>
+  <key>NSScreenCaptureUsageDescription</key>
+  <string>Diktation peut capturer l'audio de vos appels pour transcrire localement vos réunions.</string>
+</dict>
+</plist>

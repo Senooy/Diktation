@@ -29,7 +29,7 @@ notary() {
 }
 notary history >/dev/null
 export DIKTATION_SIGN_IDENTITY="$IDENTITY"
-./bundle.sh
+./scripts/build-desktop.sh
 mkdir -p dist
 APP=Diktation.app
 ZIP="dist/Diktation-$VERSION.zip"

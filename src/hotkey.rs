@@ -17,12 +17,19 @@
 //! tour (`drain`).
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
+
+#[cfg(target_os = "macos")]
+use std::sync::atomic::AtomicPtr;
+#[cfg(target_os = "macos")]
 use std::time::{Duration, Instant};
 
+#[cfg(target_os = "macos")]
 use core_foundation::base::TCFType;
+#[cfg(target_os = "macos")]
 use core_foundation::runloop::{CFRunLoop, kCFRunLoopCommonModes};
+#[cfg(target_os = "macos")]
 use core_graphics::event::{
     CGEvent, CGEventFlags, CGEventTap, CGEventTapLocation, CGEventTapOptions, CGEventTapPlacement,
     CGEventType, CallbackResult, EventField,
@@ -43,22 +50,46 @@ pub enum Key {
 
 impl Key {
     pub fn label(self) -> &'static str {
-        match self {
-            Key::Fn => "fn",
-            Key::Control => "⌃",
-            Key::Option => "⌥",
-            Key::Command => "⌘",
-            Key::Shift => "⇧",
-            Key::RightOption => crate::i18n::tr("⌥ droite", "right ⌥"),
-            Key::RightCommand => crate::i18n::tr("⌘ droite", "right ⌘"),
+        #[cfg(target_os = "macos")]
+        {
+            match self {
+                Key::Fn => "fn",
+                Key::Control => "⌃",
+                Key::Option => "⌥",
+                Key::Command => "⌘",
+                Key::Shift => "⇧",
+                Key::RightOption => crate::i18n::tr("⌥ droite", "right ⌥"),
+                Key::RightCommand => crate::i18n::tr("⌘ droite", "right ⌘"),
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            match self {
+                Key::Fn => "Fn",
+                Key::Control => "Ctrl",
+                Key::Option => "Alt",
+                Key::Command => {
+                    if cfg!(target_os = "windows") {
+                        "Win"
+                    } else {
+                        "Super"
+                    }
+                }
+                Key::Shift => "Shift",
+                Key::RightOption => crate::i18n::tr("Alt droite", "Right Alt"),
+                Key::RightCommand => crate::i18n::tr("Super droite", "Right Super"),
+            }
         }
     }
 }
 
-// Bits dépendants du côté (IOLLEvent.h).
+#[cfg(target_os = "macos")]
 const RIGHT_CMD: u64 = 0x10;
+#[cfg(target_os = "macos")]
 const RIGHT_ALT: u64 = 0x40;
+#[cfg(target_os = "macos")]
 const LEFT_CMD: u64 = 0x08;
+#[cfg(target_os = "macos")]
 const LEFT_ALT: u64 = 0x20;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -68,7 +99,14 @@ pub struct Chord {
 
 impl Default for Chord {
     fn default() -> Self {
-        Self { keys: vec![Key::Fn] }
+        #[cfg(target_os = "macos")]
+        {
+            Self { keys: vec![Key::Fn] }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            Self { keys: vec![Key::Control, Key::Shift] }
+        }
     }
 }
 
@@ -81,6 +119,7 @@ impl Chord {
     }
 
     /// La combinaison est tenue, et rien d'autre parmi les modificateurs.
+    #[cfg(target_os = "macos")]
     fn matches(&self, flags: u64) -> bool {
         if self.keys.is_empty() {
             return false;
@@ -114,6 +153,7 @@ impl Chord {
 }
 
 /// Modificateurs tenus, pour l'enregistreur de raccourci des Réglages.
+#[cfg(target_os = "macos")]
 pub fn keys_from_flags(flags: u64) -> Vec<Key> {
     let f = |m: CGEventFlags| flags & m.bits() != 0;
     let mut keys = Vec::new();
@@ -137,6 +177,11 @@ pub fn keys_from_flags(flags: u64) -> Vec<Key> {
         keys.push(Key::Shift);
     }
     keys
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn keys_from_flags(_flags: u64) -> Vec<Key> {
+    Vec::new()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -166,17 +211,23 @@ pub enum Event {
     CommandAbort,
 }
 
+#[cfg(target_os = "macos")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Kind {
     Dictation,
     Command,
 }
 
+#[cfg(target_os = "macos")]
 const TAP_MAX: Duration = Duration::from_millis(250);
+#[cfg(target_os = "macos")]
 const DOUBLE_TAP: Duration = Duration::from_millis(450);
+#[cfg(target_os = "macos")]
 const KEY_ESCAPE: i64 = 53;
+#[cfg(target_os = "macos")]
 const KEY_V: i64 = 9;
 
+#[cfg(target_os = "macos")]
 struct State {
     chord: Chord,
     /// Combinaison tenue en ce moment.
@@ -192,6 +243,7 @@ struct State {
 }
 
 static QUEUE: Mutex<VecDeque<Event>> = Mutex::new(VecDeque::new());
+#[cfg(target_os = "macos")]
 static STATE: Mutex<Option<State>> = Mutex::new(None);
 /// Combinaison du mode commande (`None` : désactivé).
 static COMMAND: Mutex<Option<Chord>> = Mutex::new(None);
@@ -199,6 +251,7 @@ static COMMAND: Mutex<Option<Chord>> = Mutex::new(None);
 pub static LISTENING: AtomicBool = AtomicBool::new(false);
 /// L'enregistreur de raccourci des Réglages est ouvert.
 pub static RECORDING_CHORD: AtomicBool = AtomicBool::new(false);
+#[cfg(target_os = "macos")]
 static TAP_PORT: AtomicPtr<std::ffi::c_void> = AtomicPtr::new(std::ptr::null_mut());
 pub static TAP_OK: AtomicBool = AtomicBool::new(false);
 
@@ -207,15 +260,29 @@ fn push(e: Event) {
     crate::core::wake();
 }
 
+/// Injecte un événement depuis l'hôte desktop (raccourci global Windows/Linux
+/// ou déclencheur UI).
+pub fn push_external(e: Event) {
+    if matches!(e, Event::Press | Event::HandsFree | Event::CommandPress)
+        && !LISTENING.load(Ordering::SeqCst)
+    {
+        crate::audio::arm();
+    }
+    push(e);
+}
+
 pub fn drain() -> Vec<Event> {
     QUEUE.lock().unwrap().drain(..).collect()
 }
 
 pub fn set_chord(chord: Chord) {
+    #[cfg(target_os = "macos")]
     if let Some(s) = STATE.lock().unwrap().as_mut() {
         s.chord = chord;
         s.active = None;
     }
+    #[cfg(not(target_os = "macos"))]
+    let _ = chord;
 }
 
 /// Un appui en cours se termine normalement au prochain changement de
@@ -224,8 +291,10 @@ pub fn set_command_chord(chord: Option<Chord>) {
     *COMMAND.lock().unwrap() = chord;
 }
 
-/// Lance le fil du `CGEventTap`. Renvoie faux si le tap n'a pas pu être créé
-/// (Accessibilité refusée) ; `start` peut être rappelé plus tard.
+/// Lance l'écouteur de raccourci global. Sur macOS utilise `CGEventTap` ;
+/// sur Windows et Linux, l'hôte Tauri enregistre le raccourci global natif
+/// (X11/Wayland/Win32) et alimente `push_external`.
+#[cfg(target_os = "macos")]
 pub fn start(chord: Chord) {
     *STATE.lock().unwrap() = Some(State {
         chord,
@@ -264,10 +333,17 @@ pub fn start(chord: Chord) {
         .expect("fil hotkey");
 }
 
+#[cfg(not(target_os = "macos"))]
+pub fn start(_chord: Chord) {
+    TAP_OK.store(true, Ordering::SeqCst);
+}
+
+#[cfg(target_os = "macos")]
 unsafe extern "C" {
     fn CGEventTapEnable(tap: *mut std::ffi::c_void, enable: bool);
 }
 
+#[cfg(target_os = "macos")]
 fn callback(_proxy: *const std::ffi::c_void, ty: CGEventType, event: &CGEvent) -> CallbackResult {
     match ty {
         CGEventType::TapDisabledByTimeout | CGEventType::TapDisabledByUserInput => {
@@ -286,6 +362,7 @@ fn callback(_proxy: *const std::ffi::c_void, ty: CGEventType, event: &CGEvent) -
     }
 }
 
+#[cfg(target_os = "macos")]
 fn on_flags(flags: u64) {
     let mut guard = STATE.lock().unwrap();
     let Some(s) = guard.as_mut() else { return };
@@ -358,6 +435,7 @@ fn on_flags(flags: u64) {
 }
 
 /// Fin d'un appui sur la combinaison `kind`.
+#[cfg(target_os = "macos")]
 fn end(s: &mut State, kind: Kind) {
     if s.hijacked {
         return;
@@ -382,6 +460,7 @@ fn end(s: &mut State, kind: Kind) {
     }
 }
 
+#[cfg(target_os = "macos")]
 fn on_key(event: &CGEvent) -> CallbackResult {
     let code = event.get_integer_value_field(EventField::KEYBOARD_EVENT_KEYCODE);
     let flags = event.get_flags();
@@ -415,6 +494,7 @@ fn on_key(event: &CGEvent) -> CallbackResult {
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn chord_matching() {
         let fn_only = Chord { keys: vec![Key::Fn] };
@@ -423,5 +503,12 @@ mod tests {
         let r_opt = Chord { keys: vec![Key::RightOption] };
         assert!(r_opt.matches(0x80000 | RIGHT_ALT));
         assert!(!r_opt.matches(0x80000 | LEFT_ALT));
+    }
+
+    #[test]
+    fn chord_label_formats_cleanly() {
+        let c = Chord { keys: vec![Key::Control, Key::Shift] };
+        assert!(!c.label().is_empty());
+        assert_eq!(Chord { keys: vec![] }.label(), "—");
     }
 }

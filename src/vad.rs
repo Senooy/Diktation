@@ -11,7 +11,7 @@
 //!   naturelle pendant une longue dictée mains libres ou réunion pour déjà
 //!   transcrire les segments terminés pendant que l'utilisateur continue de parler.
 
-use cohere_mlx::model::AudioChunk;
+use crate::engine::AudioChunk;
 
 const FRAME_MS: usize = 20;
 const ONSET_MARGIN_DB: f32 = 10.0;

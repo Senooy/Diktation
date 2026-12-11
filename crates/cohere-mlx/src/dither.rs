@@ -101,10 +101,10 @@ pub fn torch_randn(seed: u64, n: usize) -> Vec<f32> {
     }
 
     let mut data: Vec<f32> = (0..n).map(|_| rng.uniform_f32()).collect();
-    for block in data.chunks_exact_mut(16) {
+    for block in data.as_chunks_mut::<16>().0 {
         normal_fill_16(block);
     }
-    if n % 16 != 0 {
+    if !n.is_multiple_of(16) {
         // The last 16 values are redrawn so the tail is a full block.
         let tail = &mut data[n - 16..];
         for v in tail.iter_mut() {

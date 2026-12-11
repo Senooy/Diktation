@@ -201,12 +201,117 @@ fn target() -> String {
     }
 }
 
+/// Sur Linux (PipeWire / PulseAudio), récupère les vrais microphones physiques
+/// et Bluetooth avec leur nom lisible (`Description`) et leur nœud PipeWire (`Name`),
+/// en excluant les sources `.monitor` (loopback de sortie).
+#[cfg(target_os = "linux")]
+fn list_linux_pipewire_sources() -> Vec<(String, String)> {
+    let Ok(out) = std::process::Command::new("pactl")
+        .args(["list", "sources"])
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let mut results = Vec::new();
+    let mut cur_name: Option<String> = None;
+    let mut cur_desc: Option<String> = None;
+
+    let flush = |name: &mut Option<String>, desc: &mut Option<String>, out: &mut Vec<(String, String)>| {
+        if let (Some(n), Some(d)) = (name.take(), desc.take())
+            && !n.ends_with(".monitor")
+            && !d.starts_with("Monitor of ")
+        {
+            out.push((n, d));
+        }
+    };
+
+    for raw in stdout.lines() {
+        let line = raw.trim();
+        if line.starts_with("Source #") {
+            flush(&mut cur_name, &mut cur_desc, &mut results);
+        } else if let Some(rest) = line.strip_prefix("Name:") {
+            cur_name = Some(rest.trim().to_string());
+        } else if let Some(rest) = line.strip_prefix("Description:") {
+            cur_desc = Some(rest.trim().to_string());
+        }
+    }
+    flush(&mut cur_name, &mut cur_desc, &mut results);
+    results
+}
+
+/// Sur Linux, route `pipewire-alsa` vers le micro PipeWire sélectionné sans
+/// modifier le micro par défaut global du système.
+#[cfg(target_os = "linux")]
+pub fn apply_linux_mic_routing(preferred: Option<&str>) {
+    let node = preferred
+        .filter(|s| !s.trim().is_empty())
+        .and_then(|wanted| {
+            list_linux_pipewire_sources()
+                .into_iter()
+                .find(|(name, desc)| desc == wanted || name == wanted)
+                .map(|(name, _)| name)
+        });
+    // SAFETY: appelé uniquement sur les fils audio dédiés avant l'ouverture ALSA/PipeWire.
+    unsafe {
+        match node {
+            Some(n) => {
+                std::env::set_var("PIPEWIRE_NODE", &n);
+                std::env::set_var("PULSE_SOURCE", &n);
+            }
+            None => {
+                std::env::remove_var("PIPEWIRE_NODE");
+                std::env::remove_var("PULSE_SOURCE");
+            }
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn apply_linux_mic_routing(_preferred: Option<&str>) {}
+
 /// Micros présents : (noms, nom du micro par défaut du système).
 pub fn list_inputs() -> (Vec<String>, Option<String>) {
+    #[cfg(target_os = "linux")]
+    {
+        let sources = list_linux_pipewire_sources();
+        if !sources.is_empty() {
+            let default_node = std::process::Command::new("pactl")
+                .args(["get-default-source"])
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
+            let default_desc = default_node.as_deref().and_then(|dn| {
+                sources
+                    .iter()
+                    .find(|(n, _)| n == dn)
+                    .map(|(_, d)| d.clone())
+            });
+            let mut names = Vec::new();
+            for (_, desc) in sources {
+                if !names.contains(&desc) {
+                    names.push(desc);
+                }
+            }
+            return (names, default_desc);
+        }
+    }
+
     let host = cpal::default_host();
-    let mut names: Vec<String> =
-        host.input_devices().map(|d| d.filter_map(|d| d.name().ok()).collect()).unwrap_or_default();
-    names.dedup();
+    let mut names: Vec<String> = Vec::new();
+    if let Ok(devs) = host.input_devices() {
+        for d in devs {
+            if let Ok(n) = d.name()
+                && !names.contains(&n)
+            {
+                names.push(n);
+            }
+        }
+    }
     let default = host.default_input_device().and_then(|d| d.name().ok());
     (names, default)
 }
@@ -302,6 +407,7 @@ fn build(mic: &Arc<Mic>) -> Result<Open> {
     let device_id = target();
     let host = cpal::default_host();
     let preferred = PREFERRED.lock().unwrap().clone();
+    apply_linux_mic_routing(preferred.as_deref());
     // Micro choisi s'il est branché, sinon celui du système.
     let chosen = preferred.and_then(|name| {
         host.input_devices().ok()?.find(|d| d.name().is_ok_and(|n| n == name))
@@ -383,6 +489,7 @@ fn build(mic: &Arc<Mic>) -> Result<Open> {
 
 /// Identifiant CoreAudio du micro par défaut (lecture quasi gratuite), pour
 /// voir s'il a changé depuis la construction du flux.
+#[cfg(target_os = "macos")]
 fn default_input_id() -> u32 {
     #[repr(C)]
     struct Address {
@@ -407,6 +514,11 @@ fn default_input_id() -> u32 {
     let mut size = 4u32;
     unsafe { AudioObjectGetPropertyData(1, &address, 0, std::ptr::null(), &mut size, &mut id as *mut u32 as *mut _) };
     id
+}
+
+#[cfg(not(target_os = "macos"))]
+fn default_input_id() -> u32 {
+    0
 }
 
 /// Niveau affiché par la pastille (0..1), en décibels et adapté au micro :

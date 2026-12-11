@@ -224,7 +224,7 @@ fn forced_align(
     let l = labels.len();
     let s = 2 * l + 1;
     let repeats = labels.windows(2).filter(|w| w[0] == w[1]).count();
-    let label_at = |i: usize| if i % 2 == 0 { blank } else { labels[i / 2] };
+    let label_at = |i: usize| if i.is_multiple_of(2) { blank } else { labels[i / 2] };
 
     let mut prev = vec![f32::NEG_INFINITY; s];
     let mut cur = vec![f32::NEG_INFINITY; s];
@@ -503,6 +503,7 @@ impl Aligner {
     /// Each word of `text` with its CTC labels (none for punctuation only),
     /// and a message naming any pieces missing from the vocabulary.
     /// With `no_space` (Chinese, Japanese) every tokenizer piece is a word.
+    #[allow(clippy::type_complexity)]
     fn map_to_ctc_labels(
         &self,
         text: &str,
@@ -642,7 +643,7 @@ impl Aligner {
         let n = logits.mel_frames;
         let mut start_scores: Vec<f64> = Vec::with_capacity(n + 1);
         let mut end_scores: Vec<f64> = Vec::with_capacity(n + 1);
-        for pair in boundary[..2 * n].chunks_exact(2) {
+        for pair in boundary[..2 * n].as_chunks::<2>().0 {
             start_scores.push(log_sigmoid(pair[0]) as f64);
             end_scores.push(log_sigmoid(pair[1]) as f64);
         }

@@ -28,7 +28,7 @@ use crate::hotkey::{self, Event};
 use crate::i18n::{is_french, tr};
 use crate::prefs::{self, Prefs};
 use crate::store::{self, Entry, Store};
-use crate::{assist, audio, llm, macos, speakers, text, vad};
+use crate::{assist, audio, llm, platform, speakers, text, vad};
 
 /// Rythme pendant l'écoute, la transcription ou avec la pastille affichée.
 const TICK: Duration = Duration::from_millis(33);
@@ -206,6 +206,10 @@ impl Default for Core {
 }
 
 impl Core {
+    pub fn apple_llm(&self) -> Arc<llm::Llm> {
+        self.llm.clone()
+    }
+
     pub fn new() -> Self {
         let prefs = Prefs::load();
         let store = Store::open().map_err(|e| eprintln!("diktation: historique : {e}")).ok();
@@ -219,7 +223,7 @@ impl Core {
         // attendent l'étape qui les explique : l'interface envoie alors
         // `prompt_accessibility` puis `start_audio`.
         let onboarding = std::env::var("DIKTATION_ONBOARDING").is_ok_and(|v| v == "1");
-        let accessibility = macos::accessibility_trusted(!onboarding);
+        let accessibility = platform::accessibility_trusted(!onboarding);
         audio::set_preferred(Some(prefs.microphone.clone()));
         if !onboarding {
             audio::init();
@@ -247,7 +251,7 @@ impl Core {
             recording_chord: false,
             recording_command: false,
             last_error: None,
-            fn_conflict: macos::fn_key_usage().is_some_and(|v| v != 0),
+            fn_conflict: platform::fn_key_usage().is_some_and(|v| v != 0),
             llm: Arc::new(llm::Llm::new()),
             last_llm_check: Instant::now(),
             command_mode: false,
@@ -259,7 +263,11 @@ impl Core {
             dirty: true,
             audio_started: !onboarding,
             stats: (0, 0, 0.0),
-            mics: (Vec::new(), None),
+            mics: if onboarding {
+                (Vec::new(), None)
+            } else {
+                audio::list_inputs()
+            },
             installed_models: engine::available_models(),
         };
         core.stats = core.store.as_ref().map(|s| s.stats()).unwrap_or((0, 0, 0.0));
@@ -313,12 +321,12 @@ impl Core {
         if self.last_permission_check.elapsed() > Duration::from_secs(2) {
             self.last_permission_check = Instant::now();
             // Accessibilité accordée après coup : on (re)lance le tap.
-            let trusted = macos::accessibility_trusted(false);
+            let trusted = platform::accessibility_trusted(false);
             if trusted != self.accessibility {
                 self.accessibility = trusted;
                 self.dirty = true;
             }
-            let fn_conflict = macos::fn_key_usage().is_some_and(|v| v != 0);
+            let fn_conflict = platform::fn_key_usage().is_some_and(|v| v != 0);
             if fn_conflict != self.fn_conflict {
                 self.fn_conflict = fn_conflict;
                 self.dirty = true;
@@ -470,14 +478,27 @@ impl Core {
                     self.discard(false);
                 }
             }
-            Event::HandsFree => {
-                if let Phase::Listening { hands_free, .. } = &mut self.phase {
-                    *hands_free = true;
+            Event::HandsFree => match &mut self.phase {
+                Phase::Idle => {
+                    self.begin(false);
+                    if let Phase::Listening { hands_free, .. } = &mut self.phase {
+                        *hands_free = true;
+                    }
                     if self.prefs.sounds {
-                        macos::play("Pop");
+                        platform::play("Pop");
                     }
                 }
-            }
+                Phase::Listening { hands_free: true, .. } => {
+                    self.stop_and_transcribe();
+                }
+                Phase::Listening { hands_free, .. } => {
+                    *hands_free = true;
+                    if self.prefs.sounds {
+                        platform::play("Pop");
+                    }
+                }
+                Phase::Transcribing => {}
+            },
             Event::Cancel => {
                 if matches!(self.phase, Phase::Listening { .. }) {
                     self.discard(true);
@@ -540,8 +561,8 @@ impl Core {
 
     /// Début d'une écoute : dictée ou consigne du mode commande.
     fn begin(&mut self, command: bool) {
-        self.bundle_id = macos::frontmost_bundle_id().unwrap_or_default();
-        let title = (self.prefs.rewrite && assist::is_browser(&self.bundle_id)).then(macos::front_window_title).flatten();
+        self.bundle_id = platform::frontmost_bundle_id().unwrap_or_default();
+        let title = (self.prefs.rewrite && assist::is_browser(&self.bundle_id)).then(platform::front_window_title).flatten();
         self.category = assist::category_in(&self.bundle_id, title.as_deref());
         self.set_command_mode(command);
         self.start_listening();
@@ -555,7 +576,7 @@ impl Core {
             // L'arbre d'Accessibilité de Chromium / Electron met ~2 s à
             // venir : on le demande dès l'appui.
             let bundle_id = self.bundle_id.clone();
-            std::thread::spawn(move || macos::enable_accessibility_tree(&bundle_id));
+            std::thread::spawn(move || platform::enable_accessibility_tree(&bundle_id));
         }
     }
 
@@ -608,7 +629,7 @@ impl Core {
         // (`hotkey` → `audio::arm`), une erreur remonte dans `tick`.
         audio::start();
         hotkey::LISTENING.store(true, Ordering::SeqCst);
-        let app = macos::frontmost_app().unwrap_or_default();
+        let app = platform::frontmost_app().unwrap_or_default();
         self.phase = Phase::Listening {
             hands_free: false,
             started: Instant::now(),
@@ -661,7 +682,7 @@ impl Core {
         }
         hotkey::LISTENING.store(false, Ordering::SeqCst);
         if audible && self.prefs.sounds {
-            macos::play("Bottle");
+            platform::play("Bottle");
         }
         self.pill.visible = false;
         self.dirty = true;
@@ -682,7 +703,7 @@ impl Core {
             return;
         }
         if self.prefs.sounds {
-            macos::play("Tink");
+            platform::play("Tink");
         }
         self.pill.mode = "transcribing";
         self.pill.visible = true;
@@ -759,7 +780,7 @@ impl Core {
                 }
                 let millis = started.elapsed().as_millis();
                 if !text.is_empty() {
-                    macos::paste(&text, prefs.restore_clipboard);
+                    platform::paste(&text, prefs.restore_clipboard);
                 }
                 Ok((text, raw, millis))
             });
@@ -822,7 +843,7 @@ impl Core {
     fn paste_last(&self) {
         if let Some(text) = self.store.as_ref().and_then(|s| s.last_text()) {
             let restore = self.prefs.restore_clipboard;
-            std::thread::spawn(move || macos::paste(&text, restore));
+            std::thread::spawn(move || platform::paste(&text, restore));
         }
     }
 
@@ -957,8 +978,8 @@ impl Core {
             "record_chord" => self.set_recording(on, false),
             "record_command" => self.set_recording(on, true),
             "prompt_accessibility" => {
-                macos::accessibility_trusted(true);
-                macos::open_privacy_pane("Privacy_Accessibility");
+                platform::accessibility_trusted(true);
+                platform::open_privacy_pane("Privacy_Accessibility");
             }
             "reload_model" => self.load_engine(),
             "list_mics" => {
@@ -1037,6 +1058,8 @@ impl Core {
             })
             .collect();
         let state = json!({
+            "platform": platform::os_name(),
+            "asr_backend": engine::backend_name(),
             "prefs": self.prefs,
             "meetings": self.meetings.state(),
             "chord_label": self.prefs.chord.label(),
@@ -1184,15 +1207,15 @@ pub fn rewrite(llm: &llm::Llm, instructions: &str, text: String, prefs: &Prefs) 
 pub fn read_selection() -> Option<String> {
     let deadline = Instant::now() + Duration::from_millis(800);
     loop {
-        match macos::selected_text() {
-            macos::Selection::Text(s) => return Some(s),
-            macos::Selection::Empty => return None,
-            macos::Selection::Unknown
-                if Instant::now() < deadline && macos::tree_recently_enabled(Duration::from_secs(4)) =>
+        match platform::selected_text() {
+            platform::Selection::Text(s) => return Some(s),
+            platform::Selection::Empty => return None,
+            platform::Selection::Unknown
+                if Instant::now() < deadline && platform::tree_recently_enabled(Duration::from_secs(4)) =>
             {
                 std::thread::sleep(Duration::from_millis(100))
             }
-            macos::Selection::Unknown => return macos::copy_selection(),
+            platform::Selection::Unknown => return platform::copy_selection(),
         }
     }
 }

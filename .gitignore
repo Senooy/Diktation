@@ -2,6 +2,9 @@ target/
 Diktation.app/
 assets/AppIcon.iconset/
 dist/
+ui/node_modules/
+ui/dist/
+src-tauri/gen/
 .DS_Store
 .notary-profile
 .claude/

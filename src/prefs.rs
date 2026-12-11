@@ -10,8 +10,7 @@ use crate::engine::DEFAULT_MODEL;
 use crate::hotkey::{Chord, Key};
 
 pub fn data_dir() -> PathBuf {
-    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/tmp"));
-    home.join("Library/Application Support/Diktation")
+    crate::platform::data_dir()
 }
 
 fn path() -> PathBuf {
@@ -23,6 +22,37 @@ fn path() -> PathBuf {
 pub struct Snippet {
     pub trigger: String,
     pub text: String,
+}
+
+/// Raccourcis clavier configurables (partagés macOS, Windows et Linux).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Shortcuts {
+    /// Raccourci global de dictée (Windows / Linux, ex. `Alt+Space`, `Ctrl+Shift+Space`).
+    pub dictate_global: String,
+    /// Recherche rapide (ex. `Mod+K`).
+    pub quick_search: String,
+    /// Nouvelle note (ex. `Mod+N`).
+    pub new_note: String,
+    /// Ouvrir les réglages (ex. `Mod+,`).
+    pub settings: String,
+    /// Afficher / masquer la barre latérale (ex. `Mod+\`).
+    pub toggle_sidebar: String,
+    /// Démarrer / arrêter l'écoute de la note ouverte (ex. `Mod+Shift+R`).
+    pub toggle_recording: String,
+}
+
+impl Default for Shortcuts {
+    fn default() -> Self {
+        Self {
+            dictate_global: "Alt+Space".into(),
+            quick_search: "Mod+K".into(),
+            new_note: "Mod+N".into(),
+            settings: "Mod+,".into(),
+            toggle_sidebar: "Mod+\\".into(),
+            toggle_recording: "Mod+Shift+R".into(),
+        }
+    }
 }
 
 /// Correction systématique : `from` (ce que le moteur écrit) devient `to`.
@@ -84,6 +114,8 @@ pub struct Prefs {
     pub google_calendar_ics: String,
     /// Afficher la pastille flottante discrète (Nub) pendant une réunion.
     pub show_nub: bool,
+    /// Raccourcis clavier configurables (global + interface).
+    pub shortcuts: Shortcuts,
 }
 
 impl Default for Prefs {
@@ -111,9 +143,10 @@ impl Default for Prefs {
             ai_provider: "auto".into(),
             ai_model: String::new(),
             ai_endpoint: "http://127.0.0.1:11434".into(),
-            apple_calendar_enabled: true,
+            apple_calendar_enabled: cfg!(target_os = "macos"),
             google_calendar_ics: String::new(),
             show_nub: true,
+            shortcuts: Shortcuts::default(),
         }
     }
 }

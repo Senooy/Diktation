@@ -1,6 +1,12 @@
 use std::path::{Path, PathBuf};
 
 fn main() {
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("macos")
+        || std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() != Ok("aarch64")
+    {
+        return;
+    }
+
     let mlx_c_dir = PathBuf::from("mlx-c");
     if !mlx_c_dir.join("CMakeLists.txt").exists() {
         panic!("mlx-c directory not found in crates/cohere-mlx/mlx-c");

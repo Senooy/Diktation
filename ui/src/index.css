@@ -1,0 +1,185 @@
+@import "tailwindcss";
+
+:root,
+[data-theme="dark"] {
+  --bg-sidebar: #212121;
+  --bg-canvas: #292929;
+  --bg-surface: #2e2e2e;
+  --bg-card: #353534;
+  --bg-floating: #3a3939;
+  --bg-active: #313130;
+  --bg-hover: rgba(255, 255, 255, 0.045);
+
+  --ink: #ecece9;
+  --ink-secondary: #a7a7a3;
+  --ink-tertiary: #73736f;
+
+  --border: rgba(255, 255, 255, 0.08);
+  --border-strong: rgba(255, 255, 255, 0.14);
+
+  --accent-cal: #9bc0e3;
+  --accent-green: #6ec487;
+  --accent-amber: #e2b46b;
+  --accent-danger: #e06c65;
+
+  --shadow-float: 0 14px 36px rgba(0, 0, 0, 0.42), 0 1px 0 rgba(255, 255, 255, 0.06) inset;
+  --shadow-card: 0 2px 10px rgba(0, 0, 0, 0.18);
+  color-scheme: dark;
+}
+
+[data-theme="light"] {
+  --bg-sidebar: #f5f4f0;
+  --bg-canvas: #faf9f6;
+  --bg-surface: #ffffff;
+  --bg-card: #ffffff;
+  --bg-floating: #ffffff;
+  --bg-active: #eae8e1;
+  --bg-hover: rgba(28, 28, 27, 0.045);
+
+  --ink: #1c1c1b;
+  --ink-secondary: #666560;
+  --ink-tertiary: #94938e;
+
+  --border: rgba(28, 28, 27, 0.09);
+  --border-strong: rgba(28, 28, 27, 0.16);
+
+  --accent-cal: #4a7fb5;
+  --accent-green: #2e8b57;
+  --accent-amber: #b87c24;
+  --accent-danger: #c74740;
+
+  --shadow-float: 0 14px 36px rgba(28, 28, 27, 0.12), 0 0 0 1px rgba(28, 28, 27, 0.08);
+  --shadow-card: 0 2px 10px rgba(28, 28, 27, 0.05);
+  color-scheme: light;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  overflow: hidden;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Inter", system-ui, sans-serif;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  background: var(--bg-canvas);
+  color: var(--ink);
+  user-select: none;
+}
+
+html.transparent-window,
+html.transparent-window body,
+html.transparent-window #root,
+body.transparent-window,
+body.transparent-window #root {
+  background: transparent !important;
+}
+
+.font-editorial {
+  font-family: "New York", "Iowan Old Style", Georgia, "Times New Roman", serif;
+  letter-spacing: -0.015em;
+}
+
+.font-mono-num {
+  font-family: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, Consolas, monospace;
+  font-variant-numeric: tabular-nums;
+}
+
+/* Quiet custom scrollbars */
+::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: rgba(150, 150, 145, 0.22);
+  border-radius: 999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(150, 150, 145, 0.36);
+}
+
+/* Borderless CodeMirror 6 live Markdown styling */
+.diktation-cm .cm-editor {
+  background: transparent !important;
+  color: var(--ink);
+  font-size: 14.5px;
+  line-height: 1.72;
+  outline: none !important;
+  user-select: text;
+}
+.diktation-cm .cm-scroller {
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Inter", system-ui, sans-serif;
+  overflow: visible;
+}
+.diktation-cm .cm-content {
+  padding: 4px 0 80px 0;
+  caret-color: var(--ink);
+}
+.diktation-cm .cm-line {
+  padding: 1px 0;
+}
+.diktation-cm .cm-focused {
+  outline: none !important;
+}
+.diktation-cm .cm-cursor {
+  border-left: 1.5px solid var(--ink) !important;
+}
+.diktation-cm .cm-selectionBackground,
+.diktation-cm ::selection {
+  background: rgba(155, 192, 227, 0.26) !important;
+}
+.diktation-cm .cm-placeholder {
+  color: var(--ink-tertiary) !important;
+  font-style: normal;
+}
+.diktation-cm .cm-md-h1 {
+  font-family: "New York", "Iowan Old Style", Georgia, serif;
+  font-size: 22px;
+  font-weight: 600;
+  line-height: 1.4;
+}
+.diktation-cm .cm-md-h2 {
+  font-family: "New York", "Iowan Old Style", Georgia, serif;
+  font-size: 18px;
+  font-weight: 600;
+  line-height: 1.45;
+}
+.diktation-cm .cm-md-h3 {
+  font-size: 15.5px;
+  font-weight: 600;
+  line-height: 1.5;
+}
+.diktation-cm .cm-md-strong {
+  font-weight: 650;
+  color: var(--ink);
+}
+.diktation-cm .cm-md-em {
+  font-style: italic;
+}
+.diktation-cm .cm-md-strike {
+  text-decoration: line-through;
+  color: var(--ink-tertiary);
+}
+.diktation-cm .cm-md-code {
+  font-family: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, Consolas, monospace;
+  font-size: 13px;
+  background: rgba(150, 150, 145, 0.16);
+  padding: 1px 5px;
+  border-radius: 5px;
+}
+.diktation-cm .cm-md-quote {
+  color: var(--ink-secondary);
+  font-style: italic;
+}
+.diktation-cm .cm-md-syntax {
+  color: var(--ink-tertiary);
+  opacity: 0.65;
+}
